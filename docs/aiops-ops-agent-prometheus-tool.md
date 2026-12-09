@@ -37,7 +37,7 @@
 ### 跨实例聚合与查询缓存（2026-11-13）
 
 - **多副本聚合**：`process_cpu_usage` 与 `jvm_threads_states_threads{state="blocked"}` 每个实例各一条序列，多副本目标不带聚合时 `queryScalar` 只读第一条——副本 B 死锁、副本 A 正常时 `blockedThreads` 读到 0，**死锁完全不可见**。默认档因此外层 `max(...)`（监控看最坏实例：任一副本异常即告警）；堆分代明细用 `max by (id)`（多副本同 id 序列在 Java 侧 Map 里会互相覆盖，聚合后只剩 id 标签）；actuator 基线用 `sum(rate(...))`（基线不聚合时 QPS 减法用的是"随机一个副本"的基线，多副本下口径错位）。单副本部署下 `max`/`sum` 语义与裸查询完全一致，行为无变化。
-- **被动模式查询缓存**：`queryMetric` 带 15s TTL 缓存（`aiops.prometheus.query-cache-ttl`，对齐 Prometheus 抓取间隔）——模型单轮自主并发 5-6 次 queryMetric 且多轮提问常重复同一查询，TTL 内相同 PromQL 不重复打 Prometheus；**失败结果同样入缓存**，故障期天然限流，避免模型重试风暴打挂半死的 Prometheus。主动模式 `querySnapshot` 不走缓存（巡检 60s 一轮 > TTL，缓存无收益）。
+- **被动模式查询缓存**：`queryMetric` 带 15s TTL 缓存（`aiops.prometheus.query-cache-ttl`，对齐 Prometheus 抓取间隔）——模型单轮自主并发 5-6 次 queryMetric 且多轮提问常重复同一查询，TTL 内相同 PromQL 不重复打 Prometheus；**失败结果同样入缓存**，故障期天然限流，避免模型重试风暴打挂半死的 Prometheus。主动模式 `querySnapshot` 不走缓存（巡检 60s 一轮 > TTL，缓存无收益）。2026-12-08 补强三条边界：TTL 从查询完成时刻起算（慢查询不会把 15s 提前缩成 10s）；缓存上限 256 条，超限先清过期项、仍超限逐条淘汰而不是整表 `clear()`（避免把刚插入的条目一起清空、瞬时放大并发查询）；`promql` 为 null/空白时直接返回结构化 `"PromQL 不能为空"`，不进入 `ConcurrentHashMap.get(null)` 的 NPE 路径。
 
 ### 新建 opsAgentClient Bean（而非复用 deepseekChatClient）
 

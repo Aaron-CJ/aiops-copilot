@@ -40,6 +40,26 @@ public class AuditLogger {
         audit.warn("巡检|DEGRADED|reason={}|elapsedMs={}", reason, elapsedMs);
     }
 
+    /**
+     * 巡检进入监控盲区：本轮所有目标的指标都不可观测，既无法判 normal 也无法判故障。
+     * <p>
+     * 必须独立于普通 degraded：否则运维只会看到 "unknown"，不知道是 Prometheus 挂了
+     * 还是模型输出坏了。targets 是快照中的目标总数。
+     */
+    public void inspectionBlind(String reason, int targets) {
+        audit.warn("巡检|BLIND|reason={}|targets={}", reason, targets);
+    }
+
+    /**
+     * 自动深度诊断被抑制：指标全部不可观测时，r1 拿不到证据，只会烧 CPU 并可能被误当作
+     * "深度分析已完成"。记录 SUPPRESSED 而不是 REJECTED——这不是队列/防抖拒绝，而是
+     * 保护性拦截，必须能在审计里明确区分。
+     */
+    public void deepDiagnosisSuppressed(String trigger, String fingerprint, String reason) {
+        audit.warn("深度诊断|SUPPRESSED|trigger={}|fingerprint={}|reason={}",
+                trigger, fingerprint, reason);
+    }
+
     /** AI 漏报兜底介入（AI 判 normal 但指标超阈值，代码强改 warning/critical）。
      *  带目标名——多目标下审计必须能定位是哪个应用被强改 */
     public void backstopTriggered(String targetName, String aiStatus, String forcedStatus, String metric, double value) {

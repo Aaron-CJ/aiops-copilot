@@ -39,6 +39,8 @@ class ApiTokenAuthFilterTest {
         filter.doFilter(request, response, chain);
         assertNull(chain.getRequest(), "鉴权失败时不得放行到下游");
         assertEquals(401, response.getStatus());
+        assertEquals("Bearer", response.getHeader("WWW-Authenticate"),
+                "401 必须声明 Bearer 认证方案（RFC 7235）");
         assertTrue(response.getContentAsString().contains("\"code\":401"),
                 "401 响应体应沿用全局 Result 结构: " + response.getContentAsString());
     }

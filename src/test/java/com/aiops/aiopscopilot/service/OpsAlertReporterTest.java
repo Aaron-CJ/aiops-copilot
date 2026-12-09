@@ -1,11 +1,19 @@
 package com.aiops.aiopscopilot.service;
 
 import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import org.junit.jupiter.api.Test;
+import org.slf4j.LoggerFactory;
+
+import com.aiops.aiopscopilot.common.audit.AuditLogger;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.mock;
 
 /**
  * OpsAlertReporter.logNormal 的多目标行格式：逐目标压缩列出关键指标，
@@ -65,5 +73,30 @@ class OpsAlertReporterTest {
                 Map.of("app-2", Map.of("error", "prometheus down")));
         String line = OpsAlertReporter.normalLine(snapshot);
         assertTrue(line.contains("[app-2] 查询失败: prometheus down"), "失败目标应显示原因而非六个 null: " + line);
+    }
+
+    /** 告警级别不随 JVM 默认 Locale 变成土耳其语 İ；原始输出为空时不应把 null 写进日志参数 */
+    @Test
+    void report_usesRootLocaleAndToleratesNullRawOutput() {
+        Logger logger = (Logger) LoggerFactory.getLogger(OpsAlertReporter.class);
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        logger.addAppender(appender);
+        Locale original = Locale.getDefault();
+        try {
+            Locale.setDefault(Locale.forLanguageTag("tr-TR"));
+            OpsAlertReporter reporter = new OpsAlertReporter(mock(AuditLogger.class));
+            reporter.report("WARNING|APP=aiops-copilot;", "warning", "CPU 偏高", "单核打满", "扩容",
+                    Map.of("targets", Map.of("aiops-copilot", block(0.9, 0.4, 1.0, 0.1, 0.0, 0.0)),
+                            "x", "y"), null);
+
+            assertEquals(1, appender.list.size(), "report 应只输出一条 ERROR 级报告");
+            String message = appender.list.getFirst().getFormattedMessage();
+            assertTrue(message.contains("级别: WARNING"), "土耳其语 Locale 下也必须是大写 WARNING: " + message);
+            assertTrue(message.contains("根因分析: 单核打满"), message);
+        } finally {
+            Locale.setDefault(original);
+            logger.detachAppender(appender);
+        }
     }
 }

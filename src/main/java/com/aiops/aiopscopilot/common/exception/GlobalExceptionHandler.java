@@ -149,6 +149,15 @@ public class GlobalExceptionHandler {
     }
 
     /**
+     * 普通响应写出时客户端提前断开（Tomcat ClientAbortException）。
+     * 响应通道已不可用，不应落入兜底 handler 误报“系统未知异常”并尝试回写 JSON。
+     */
+    @ExceptionHandler(org.apache.catalina.connector.ClientAbortException.class)
+    public void handleClientAbort(org.apache.catalina.connector.ClientAbortException e) {
+        log.debug("客户端已断开: {}", e.getMessage());
+    }
+
+    /**
      * 处理未知异常
      */
     @ExceptionHandler(Exception.class)

@@ -38,18 +38,21 @@ public class IncidentStore {
     static final int RESOLVED_NORMAL_ROUNDS = 3;
 
     /**
-     * RESOLVED 事件的保留窗口：超过该时长后从内存清除。
+     * RESOLVED 事件的保留窗口：超过该时长后从内存清除（仅内存纪律）。
      * <p>
-     * 复发判定依赖"同指纹的旧 RESOLVED 记录还在"——但无限期保留有两个问题：
-     * 内存单调增长；且"数月前的同指纹"被当成 relapse 已无意义（早就是独立事件）。
-     * 窗口取 1 小时：覆盖同一次故障的合理复发周期，过期后同指纹按全新 NEW 处理。
+     * 复发判定不依赖该窗口——{@link #recordOrUpdate} 对"无旧记录"与"旧记录已 RESOLVED"
+     * 两种情况产出的全新 NEW 事件完全相同，过期与否行为一致。窗口存在的意义只有两个：
+     * 内存不单调增长；"数月前的同指纹"已无保留价值。
      */
     static final Duration RESOLVED_TTL = Duration.ofHours(1);
 
-    /** 指纹分桶阈值：CPU / 堆 / GC 的告警线（与 OpsScheduler 兜底口径独立，仅用于指纹特征提取） */
+    /** 指纹分桶阈值：CPU / 堆的告警线（与 OpsScheduler 兜底口径独立，仅用于指纹特征提取） */
     private static final double CPU_BUCKET_THRESHOLD = 0.8;
     private static final double HEAP_BUCKET_THRESHOLD = 0.85;
-    private static final double GC_BUCKET_THRESHOLD = 10;
+    /** 指纹分桶 GC 告警线：与 OpsScheduler 兜底的 "gc5m > 10" 是同一条线，共用常量防双源漂移 */
+    static final double GC_BUCKET_THRESHOLD = 10;
+    /** 慢请求特征线：与巡检 Prompt 的 "maxRequestSeconds > 5 秒" 口径一致 */
+    private static final double SLOW_REQUEST_SECONDS = 5.0;
 
     /** fingerprint → Incident */
     private final Map<String, Incident> incidents = new ConcurrentHashMap<>();
@@ -148,7 +151,7 @@ public class IncidentStore {
         return resolved;
     }
 
-    /** 仅用于诊断/调试：返回当前活跃（NEW+ACTIVE）事件数。显式枚举而非 !=RESOLVED，防新增状态时静默被计入。 */
+    /** 仅供测试断言使用：返回当前活跃（NEW+ACTIVE）事件数。显式枚举而非 !=RESOLVED，防新增状态时静默被计入。 */
     public int activeCount() {
         return (int) incidents.values().stream()
                 .filter(i -> i.status == IncidentStatus.NEW || i.status == IncidentStatus.ACTIVE)
@@ -204,6 +207,13 @@ public class IncidentStore {
         double gc5m = asDouble(snapshot.get("gcCountLast5m"));
         if (gc5m > GC_BUCKET_THRESHOLD) {
             body.append("FREQUENT_GC;");
+        }
+        // 慢请求：只延迟异常、没有其它硬信号时，必须让指纹带上 SLOW_REQ——
+        // 否则 warning 指纹退化成 ZERO_QPS，会被空闲基线门控当成"空闲"降为 normal，
+        // 慢接口信号彻底消失（低流量服务尤其容易命中）。
+        double maxRequestSeconds = asDouble(snapshot.get("maxRequestSeconds"));
+        if (maxRequestSeconds > SLOW_REQUEST_SECONDS && body.isEmpty()) {
+            body.append("SLOW_REQ;");
         }
         // ZERO_QPS 只作为兜底特征：已有死锁/阻塞/CPU/堆/GC 等更具体信号时不再附加。
         // 否则同一故障会因"最近一分钟恰好有没有流量"在两种指纹间抖动，被状态机拆成两条

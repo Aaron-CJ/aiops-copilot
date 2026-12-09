@@ -53,6 +53,19 @@ class TargetsPropertiesTest {
         assertTrue(ex.getMessage().contains("name 重复"), ex.getMessage());
     }
 
+    /**
+     * 用户目标 name 与自动补位的 self 重名（但 application 不同）：
+     * 旧逻辑只在用户列表循环内查重，self 追加后不再校验 → 产生两个同名目标，
+     * SnapshotCollector 以 name 为键，会静默覆盖掉其中一个应用。
+     */
+    @Test
+    void userTargetNameConflictsWithAutoSelfRejected() {
+        TargetsProperties props = propsOf(new MonitoredTarget(SELF, "order-service", null));
+        IllegalStateException ex = assertThrows(IllegalStateException.class,
+                () -> props.resolved(SELF));
+        assertTrue(ex.getMessage().contains("name 重复"), ex.getMessage());
+    }
+
     /** application 重复：两个目标指向同一标签，指标无法区分，fail-fast */
     @Test
     void duplicateApplicationRejected() {

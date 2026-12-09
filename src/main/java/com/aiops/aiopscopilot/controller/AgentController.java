@@ -45,7 +45,7 @@ public class AgentController {
      * @return 模型生成的健康评估文本
      */
     @GetMapping("/ops")
-    public Result<String> ops(@RequestParam(defaultValue = "请检查当前服务器健康状态，包括 CPU 占用率和内存剩余，并给出简短评估。") String message) {
+    public Result<String> ops(@RequestParam(name = "message", defaultValue = "请检查当前服务器健康状态，包括 CPU 占用率和内存剩余，并给出简短评估。") String message) {
         RequestLimits.checkMessage(message);
         // opsAgentClient 已通过 defaultSystem 注入 AIOps 人设，这里不再重复 .system()
         long start = System.currentTimeMillis();

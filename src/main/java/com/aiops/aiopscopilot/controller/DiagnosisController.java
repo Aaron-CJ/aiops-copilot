@@ -37,7 +37,7 @@ public class DiagnosisController {
      * @param message 运维人员想让深度模型重点分析的问题（可空）
      */
     @PostMapping
-    public Result<TaskView> submit(@RequestParam(required = false, defaultValue = "") String message) {
+    public Result<TaskView> submit(@RequestParam(name = "message", required = false, defaultValue = "") String message) {
         RequestLimits.checkMessage(message);
         DiagnosisTask task = diagnosisService.submitManual(message.isBlank() ? null : message.trim());
         if (task == null) {
@@ -49,7 +49,7 @@ public class DiagnosisController {
 
     /** 轮询任务状态：PENDING/RUNNING 时 report 为空，SUCCEEDED/FAILED 后可读终态 */
     @GetMapping("/{taskId}")
-    public Result<TaskView> get(@PathVariable String taskId) {
+    public Result<TaskView> get(@PathVariable("taskId") String taskId) {
         DiagnosisTask task = diagnosisService.get(taskId);
         if (task == null) {
             return Result.fail(ResultCode.NOT_FOUND, "任务不存在或已被清理（终态任务仅保留最近一批）");

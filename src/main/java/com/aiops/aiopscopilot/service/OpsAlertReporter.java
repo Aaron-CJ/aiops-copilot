@@ -1,6 +1,7 @@
 package com.aiops.aiopscopilot.service;
 
 import java.time.Duration;
+import java.util.Locale;
 import java.util.Map;
 
 import org.slf4j.Logger;
@@ -54,7 +55,7 @@ public class OpsAlertReporter {
                        Map<String, Object> metricsSnapshot, String modelRawOutput) {
         StringBuilder sb = new StringBuilder(512);
         sb.append("\n==================================================");
-        sb.append("\n[AIOps 巡检告警] 级别: ").append(status.toUpperCase());
+        sb.append("\n[AIOps 巡检告警] 级别: ").append(status.toUpperCase(Locale.ROOT));
         String target = IncidentStore.targetOf(fingerprint);
         if (target != null) {
             sb.append("\n目标: ").append(target);
@@ -70,7 +71,9 @@ public class OpsAlertReporter {
         sb.append("\n处置建议: ").append(suggestion);
         sb.append("\n==================================================");
         log.error(sb.toString());
-        log.debug("[AIOps] 模型原始输出:\n{}", modelRawOutput);
+        if (modelRawOutput != null) {
+            log.debug("[AIOps] 模型原始输出:\n{}", modelRawOutput);
+        }
         audit.incidentNew(fingerprint, status, summary);
     }
 

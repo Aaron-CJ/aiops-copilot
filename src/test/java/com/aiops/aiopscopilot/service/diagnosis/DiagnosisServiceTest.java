@@ -109,6 +109,30 @@ class DiagnosisServiceTest {
                 DiagnosisTask.Trigger.LOW_CONFIDENCE, "FP|B;", Map.of(), "b"));
     }
 
+    /**
+     * 自动升级保护：生产快照所有目标指标都是 -1 时，submitEscalated 必须在入队前拒绝，
+     * 并留下 SUPPRESSED 审计/指标；否则会重新走 15 分钟 r1 烧 CPU 的老路。
+     */
+    @Test
+    void autoEscalationIsSuppressedWhenAllTargetMetricsAreUnobservable() {
+        MetricsService metrics = mock(MetricsService.class);
+        AuditLogger audit = mock(AuditLogger.class);
+        DiagnosisService guarded = new DiagnosisService(null, null, mock(OpsAlertReporter.class),
+                audit, metrics, Duration.ofMinutes(15), QUEUE_CAPACITY,
+                DEDUP_WINDOW_MINUTES, MAX_FINISHED_TASKS, Duration.ZERO);
+        Map<String, Object> blindSnapshot = Map.of("targets", Map.of(
+                "app-a", Map.of("cpuUsage", -1.0, "blockedThreads", -1.0,
+                        "heapUsage", -1.0, "qpsLast1m", -1.0, "gcCountLast5m", -1.0)));
+
+        assertNull(guarded.submitEscalated(
+                DiagnosisTask.Trigger.PARSE_FAIL, "PARSE_FAIL", blindSnapshot, "全 -1"),
+                "指标全 -1 时自动升级必须被抑制，绝不能调用 r1");
+        verify(metrics).recordDiagnosisSuppressed(
+                DiagnosisTask.Trigger.PARSE_FAIL, "metrics_unobservable");
+        verify(audit).deepDiagnosisSuppressed(
+                DiagnosisTask.Trigger.PARSE_FAIL, "PARSE_FAIL", "metrics_unobservable");
+    }
+
     /** 队列满（容量 20 且 worker 不启动）：第 21 个被拒 */
     @Test
     void queueFullRejectsNewTask() throws Exception {
@@ -379,6 +403,49 @@ class DiagnosisServiceTest {
                 "终态后的簿记异常不允许覆盖成功报告");
         assertEquals("# 第二份成功报告", service.get(second.taskId()).report(),
                 "簿记异常不允许杀死 worker，第二个任务必须继续被消费");
+    }
+
+    /**
+     * 容量 1 的边界：预留数不能超过 capacity-1，否则手动阈值变成 0，
+     * 人工诊断端点会永久 503（容量 1 也该有一个手动入口）。
+     * 同时锁定取舍：唯一槽位被手动任务占满后，自动升级只能被 queue_full 拒绝，
+     * 这是容量 1 无法同时预留自动槽位的明确结果。
+     */
+    @Test
+    void manualSubmitAllowedWhenQueueCapacityIsOne() {
+        SnapshotCollector collector = mock(SnapshotCollector.class);
+        when(collector.collect()).thenReturn(Map.of("cpuUsage", 0.1));
+        AuditLogger audit = new AuditLogger();
+        service = new DiagnosisService(null, collector, new OpsAlertReporter(audit), audit,
+                new MetricsService(new SimpleMeterRegistry()), Duration.ofMinutes(15),
+                1, DEDUP_WINDOW_MINUTES, MAX_FINISHED_TASKS, Duration.ZERO);
+
+        assertNotNull(service.submitManual("容量 1 时手动入口也必须可用"),
+                "预留槽位不得把容量 1 的手动阈值压成 0");
+        assertNull(service.submitEscalated(
+                DiagnosisTask.Trigger.PERSISTENT, "FP|CAP1-AFTER-MANUAL;",
+                Map.of("cpuUsage", 0.1), null),
+                "容量 1 的唯一槽位被手动任务占满后，自动升级必须被 queue_full 拒绝");
+    }
+
+    /**
+     * 容量 1 的空闲槽位仍可供自动升级使用；只有队列已被占用时才拒绝。
+     * 与上一条共同固定容量 1 的取舍，避免后续把 reservedAutoSlots 改回 1 又让手动入口 503。
+     */
+    @Test
+    void autoEscalationUsesOnlySlotWhenQueueCapacityIsOneAndEmpty() {
+        service = new DiagnosisService(null, null, new OpsAlertReporter(new AuditLogger()),
+                new AuditLogger(), new MetricsService(new SimpleMeterRegistry()), Duration.ofMinutes(15),
+                1, DEDUP_WINDOW_MINUTES, MAX_FINISHED_TASKS, Duration.ZERO);
+
+        assertNotNull(service.submitEscalated(
+                DiagnosisTask.Trigger.PERSISTENT, "FP|CAP1-AUTO;",
+                Map.of("cpuUsage", 0.1), null),
+                "容量 1 且队列空闲时，自动升级应可使用唯一槽位");
+        assertNull(service.submitEscalated(
+                DiagnosisTask.Trigger.PERSISTENT, "FP|CAP1-AUTO-FULL;",
+                Map.of("cpuUsage", 0.1), null),
+                "容量 1 的唯一槽位被占用后，自动升级必须被 queue_full 拒绝");
     }
 
     /** 手动提交不走防抖：同指纹（manual）可连续提交 */
