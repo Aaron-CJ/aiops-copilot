@@ -11,9 +11,12 @@ import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
 import java.io.OutputStream;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.net.InetSocketAddress;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -32,8 +35,8 @@ import static org.junit.jupiter.api.Assertions.*;
  *   <li><b>编码路径未退化</b>：假服务按 URL 解码后断言收到的 PromQL——
  *       {@code queryRaw} 的"URLEncoder 编码一次 + 传 java.net.URI 绝对地址"方案
  *       一旦被改成 RestClient 二次编码，这里会立刻红（项目踩过两次编码坑）</li>
- *   <li><b>并行生效</b>：每条查询注入固定延迟，串行耗时 ≈ 8×延迟、并行 ≈ 1×延迟，
- *       用墙钟断言把"查询并行"这个优化钉死，防止将来被改回串行</li>
+ *   <li><b>并行生效</b>：每条查询注入固定延迟，假服务记录在途请求的最大并发数 ≥2；
+ *       串行实现的最大并发恒为 1。不使用墙钟断言，避免 CI 负载抖动误红</li>
  * </ol>
  */
 class PrometheusToolSnapshotTest {
@@ -41,14 +44,14 @@ class PrometheusToolSnapshotTest {
     /** 每条查询注入的固定延迟（毫秒）——串行 8×200=1600ms，并行 ≈200ms */
     private static final long QUERY_DELAY_MILLIS = 200;
 
-    /** 墙钟上界：并行应远小于串行总耗时；留足余量避免 CI 抖动误红 */
-    private static final long PARALLEL_BUDGET_MILLIS = 1200;
-
     private HttpServer server;
     private String baseUrl;
     /** 收到的 PromQL 原文（按到达顺序）——并发下顺序不固定，用集合断言 */
     private final List<String> receivedQueries = new CopyOnWriteArrayList<>();
     private final AtomicInteger requestCount = new AtomicInteger();
+    /** 假服务侧的在途请求数与观测到的最大并发数：并行与否用服务端事实判定，不用墙钟 */
+    private final AtomicInteger inFlight = new AtomicInteger();
+    private final AtomicInteger maxConcurrent = new AtomicInteger();
 
     @BeforeEach
     void startServer() throws IOException {
@@ -69,12 +72,16 @@ class PrometheusToolSnapshotTest {
     /** 假 Prometheus：按查询内容返回不同的固定值 */
     private void handleQuery(HttpExchange exchange) throws IOException {
         requestCount.incrementAndGet();
+        int active = inFlight.incrementAndGet();
+        maxConcurrent.accumulateAndGet(active, Math::max);
         String promql = decodeQueryParam(exchange.getRequestURI().getRawQuery());
         receivedQueries.add(promql);
         try {
             Thread.sleep(QUERY_DELAY_MILLIS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+        } finally {
+            inFlight.decrementAndGet();
         }
         byte[] body = prometheusResponse(promql).getBytes(StandardCharsets.UTF_8);
         exchange.getResponseHeaders().add("Content-Type", "application/json");
@@ -272,17 +279,29 @@ class PrometheusToolSnapshotTest {
     @Test
     void queriesRunInParallel() {
         PrometheusTool tool = new PrometheusTool(baseUrl);
-        long start = System.currentTimeMillis();
         tool.querySnapshot(new MonitoredTarget("self", "aiops-copilot", null));
-        long elapsed = System.currentTimeMillis() - start;
 
-        assertEquals(8, requestCount.get(), "默认档应发出 8 条查询（6 语义 + 2 条 QPS 子查询）");
-        assertTrue(elapsed < PARALLEL_BUDGET_MILLIS,
-                "8 条查询串行需 ≈" + (8 * QUERY_DELAY_MILLIS) + "ms，并行应 ≈" + QUERY_DELAY_MILLIS
-                        + "ms；实际 " + elapsed + "ms（查询可能被改回串行了？）");
+        assertEquals(PrometheusTool.jvmDefaultProfile().size() + 2, requestCount.get(),
+                "默认档查询数 = 语义模板数 + QPS 两条子查询；写死数字会在新增语义键时无谓爆红");
+        assertTrue(maxConcurrent.get() >= 2,
+                "服务端必须观测到至少 2 条查询同时在途；串行实现的最大并发恒为 1（实测 " + maxConcurrent.get() + "）");
     }
 
     // ==================== 被动模式查询缓存 ====================
+
+    /** 模型传 null/空白 PromQL 不能 NPE：ConcurrentHashMap.get(null) 会直接炸掉整轮工具调用 */
+    @Test
+    void nullOrBlankPromqlReturnsStructuredError() {
+        PrometheusTool tool = new PrometheusTool(baseUrl);
+
+        Map<String, Object> nullResult = tool.queryMetric(null);
+        Map<String, Object> blankResult = tool.queryMetric("   ");
+
+        assertEquals(0, nullResult.get("count"));
+        assertEquals("PromQL 不能为空", nullResult.get("error"));
+        assertEquals(0, blankResult.get("count"));
+        assertEquals(0, requestCount.get(), "非法参数不能打到 Prometheus");
+    }
 
     /**
      * TTL 内同一 PromQL 不重复打 Prometheus（2026-11-13）：模型单轮可并发发起
@@ -312,5 +331,52 @@ class PrometheusToolSnapshotTest {
         tool.queryMetric("jvm_threads_states_threads{state=\"blocked\"}");   // 不同 key → 必发
 
         assertEquals(3, requestCount.get(), "过期重发 + 不同 PromQL 独立，共 3 次 HTTP");
+    }
+
+    /**
+     * TTL 必须从查询完成时刻起算：假服务每次延迟 200ms，TTL 设 100ms。
+     * 若从查询开始前起算，第一次结果返回时已经过期，第二次必然重发；
+     * 从完成时刻起算，第二次应直接命中缓存。
+     */
+    @Test
+    void ttlStartsAfterQueryCompletes() {
+        PrometheusTool tool = new PrometheusTool(baseUrl, Duration.ofMillis(100));
+        String promql = "process_cpu_usage{application=\"aiops-copilot\"}";
+
+        tool.queryMetric(promql);
+        tool.queryMetric(promql);
+
+        assertEquals(1, requestCount.get(),
+                "TTL 应从查询完成时刻起算；从开始前起算会把 100ms 缓存窗口全部耗在 200ms 查询里");
+    }
+
+    /**
+     * 缓存条目超限时必须逐条淘汰而不是 clear：当前实现上限 256。
+     * 直接用反射把缓存填到 257 条，再调用 evictQueryCache，断言仍然有界；
+     * 这能锁住"淘汰后 map 过大"和"误把全表清空"两种回归。
+     */
+    @SuppressWarnings("unchecked")
+    @Test
+    void cacheEvictionKeepsEntriesBoundedInsteadOfClearingAll() throws Exception {
+        PrometheusTool tool = new PrometheusTool(baseUrl, Duration.ofSeconds(15));
+        tool.queryMetric("seed-query");
+
+        Field cacheField = PrometheusTool.class.getDeclaredField("queryCache");
+        cacheField.setAccessible(true);
+        Map<String, Object> cache = (Map<String, Object>) cacheField.get(tool);
+        Object seedEntry = cache.get("seed-query");
+        assertNotNull(seedEntry, "种子查询应已写入缓存");
+
+        for (int i = 0; i < 256; i++) {
+            cache.put("filler-" + i, seedEntry);
+        }
+        assertTrue(cache.size() > 256, "测试前置：缓存应超过上限");
+
+        Method evict = PrometheusTool.class.getDeclaredMethod("evictQueryCache", long.class);
+        evict.setAccessible(true);
+        evict.invoke(tool, System.currentTimeMillis());
+
+        assertTrue(cache.size() <= 256, "淘汰后缓存必须回到 256 条以内，实际 " + cache.size());
+        assertFalse(cache.isEmpty(), "淘汰不能演变成 clear 全表");
     }
 }

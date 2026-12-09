@@ -46,10 +46,11 @@ aiops:
     #     metrics:
     #       qpsLast1m: 'sum(rate(http_requests_total{app="pay"}[1m]))'
   inspection:
-    # 巡检 LLM 调用超时（秒）。默认 45 = 单目标（60s 周期的 75%）；
-    # 多目标部署 Prompt 与输出都更长，实测 2 目标 + 机器负载下 45s 不够（llm_timeout 连发），
-    # 建议按目标数上调至 90-150（fixedDelay 语义下轮次自动拉长，不会堆积）
-    llm-timeout-seconds: ${AIOPS_INSPECTION_LLM_TIMEOUT_SECONDS:45}
+    # 巡检 LLM 调用硬超时（秒）。默认 90：
+    # - 稳定 system prompt 让 Ollama prompt cache 命中，热态实测 13-27s；
+    # - 模型被卸载后冷启动要加载约 6s，并全量 prompt eval 约 33-51s，45s 会误报 llm_timeout；
+    # - 90s 覆盖单目标冷启动，同时保留硬上限；多目标/负载更高时可按目标数上调。
+    llm-timeout-seconds: ${AIOPS_INSPECTION_LLM_TIMEOUT_SECONDS:90}
   diagnosis:
     # 深度诊断任务队列（DiagnosisService，白皮书 4.2），均可用环境变量覆盖
     queue-capacity: ${AIOPS_DIAGNOSIS_QUEUE_CAPACITY:20}          # 有界队列容量，满则拒绝并记审计；其中 1/4（至少 1 槽）为自动升级预留，手动提交在空闲槽位不足时先被限流
@@ -82,7 +83,7 @@ spring:
       embedding: ollama
     # 收紧 Spring AI 框架级重试（2026-11-13 调整；2026-11-14 语义修正）。
     # 默认值 max-attempts=10 + backoff 倍率 5 + 上限 180s ⇒ 单次失败调用最多重试约 19 分钟，
-    # 而本项目自研了超时（巡检 45s / 深度诊断 15min）、阈值降级、推理让路三层防线——
+    # 而本项目自研了超时（巡检 90s / 深度诊断 15min）、阈值降级、推理让路三层防线——
     # 框架重试会绕开这三层：巡检超时只中断"等待"，底层虚拟线程继续重试打 Ollama，
     # 每分钟新增一个 ⇒ Ollama 挂 1 小时后 60 个僵尸重试线程同时在打，
     # 恢复瞬间被淹没（NUM_PARALLEL=1 时更致命）。

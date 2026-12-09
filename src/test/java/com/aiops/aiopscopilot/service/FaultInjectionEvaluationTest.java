@@ -131,9 +131,10 @@ class FaultInjectionEvaluationTest {
         assertEquals("normal", j.status(),
                 "纯延迟不应触发硬阈值兜底——慢接口是 LLM 语义层用例: " + j);
 
-        // 同时记录当前指纹行为：纯延迟无指标特征，指纹退化为 APP 前缀 + 裸级别，
-        // 同类 warning 会被合并为同一事件（LLM 层根因文本不参与指纹，设计如此）
-        assertEquals("WARNING|APP=aiops-copilot;", IncidentStore.fingerprintOf("aiops-copilot", "warning", snap));
+        // 纯延迟不触发硬阈值（状态仍由 LLM 语义层判定），但指纹必须带 SLOW_REQ：
+        // 否则会被 ZERO_QPS 空闲基线门控当成空闲，慢接口 warning 被静默降成 normal。
+        assertEquals("WARNING|APP=aiops-copilot;SLOW_REQ;",
+                IncidentStore.fingerprintOf("aiops-copilot", "warning", snap));
     }
 
     // ==================== F5 瞬时尖峰：单轮捕获后自动 RESOLVED，不产生持续告警 ====================

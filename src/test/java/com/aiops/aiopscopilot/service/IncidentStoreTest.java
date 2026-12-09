@@ -117,6 +117,26 @@ class IncidentStoreTest {
     // ==================== A2. IncidentStore 加固行为：durationOf、RESOLVED TTL、并发更新 ====================
 
     /**
+     * 只有慢请求、没有其它硬信号时，指纹必须带 SLOW_REQ 而不是退化成 ZERO_QPS：
+     * 否则空闲基线门控会把 warning 降成 normal，慢接口信号彻底丢失。
+     */
+    @Test
+    void slowRequestOnly_isFingerprintedAsSlowReqNotZeroQps() {
+        Map<String, Object> snap = new HashMap<>();
+        snap.put("cpuUsage", 0.2);
+        snap.put("blockedThreads", 0.0);
+        snap.put("heapUsage", 0.3);
+        snap.put("qpsLast1m", 0.0);
+        snap.put("gcCountLast5m", 0.0);
+        snap.put("maxRequestSeconds", 6.0);
+
+        String fp = IncidentStore.fingerprintOf("aiops-copilot", "warning", snap);
+
+        assertTrue(fp.contains("SLOW_REQ;"), "慢请求必须成为指纹特征: " + fp);
+        assertFalse(fp.contains("ZERO_QPS;"), "慢请求已提供具体信号，不应再退化成空闲 QPS: " + fp);
+    }
+
+    /**
      * 多目标按目标归档：只有本轮 normal 的目标所辖事件递增计数，
      * 另一目标持续异常时其事件必须保持 ACTIVE（否则 multi-target 下永不恢复）。
      */

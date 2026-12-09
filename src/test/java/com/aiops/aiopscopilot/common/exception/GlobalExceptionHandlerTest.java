@@ -87,4 +87,14 @@ class GlobalExceptionHandlerTest {
         assertDoesNotThrow(() -> handler.handleClientDisconnect(
                 new AsyncRequestNotUsableException("Connection reset by peer")));
     }
+
+    /**
+     * 普通响应写出时客户端提前断开（Tomcat ClientAbortException，2026-12-05 启动实测）：
+     * 响应通道已不可用，静默完成，不再落兜底 handler 误报“系统未知异常”并二次回写失败。
+     */
+    @Test
+    void clientAbortIsHandledSilently() {
+        assertDoesNotThrow(() -> handler.handleClientAbort(
+                new org.apache.catalina.connector.ClientAbortException("Connection reset by peer")));
+    }
 }

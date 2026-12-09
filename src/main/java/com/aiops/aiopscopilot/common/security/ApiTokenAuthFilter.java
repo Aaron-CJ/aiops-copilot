@@ -119,6 +119,8 @@ public class ApiTokenAuthFilter extends OncePerRequestFilter {
     private void writeUnauthorized(HttpServletRequest request, HttpServletResponse response) throws IOException {
         response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
         response.setContentType("application/json;charset=UTF-8");
+        // RFC 7235：401 应声明认证方案，便于标准 HTTP 客户端/网关识别
+        response.setHeader("WWW-Authenticate", "Bearer");
         response.getWriter().write(MAPPER.writeValueAsString(
                 Result.fail(ResultCode.UNAUTHORIZED.getCode(), "未授权：缺少或无效的 API Token")));
         log.warn("拒绝未授权访问：{} {}", request.getMethod(), request.getRequestURI());

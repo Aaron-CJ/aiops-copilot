@@ -1,7 +1,7 @@
 # 事件状态机、降级与深度诊断设计
 
 > 配套白皮书 §4.1（双模型路由 + 可靠性增强）、§4.2/4.3（异步深度诊断与升级路由）与 §5.1（事件生命周期管理）的详细设计文档。
-> 本文档的实现已通过 207 个测试（205 单测 + 2 集成；单测集 2026-11-14 `clean test` 全量全绿，集成集需本地 Milvus/Ollama 基础设施、以 `gradle integrationTest` 触发；明细见 §6.8）+ 端到端死锁/降级/深度诊断链路验证。
+> 本文档的实现已通过 239 个测试（237 单测 + 2 集成；单测集 2026-12-08 全量全绿，集成集需本地 Milvus/Ollama 基础设施、以 `gradle integrationTest` 触发；明细见 §6.8）+ 端到端死锁/降级/深度诊断链路验证。
 >
 > 阅读路线：**§1** 讲两条硬约束（告警不刷屏、LLM 挂了巡检不能停）与 AI 漏报兜底，**§2** 事件状态机与指纹去重，**§3** Ollama 降级与阈值兜底，**§4** 单元与端到端验证，**§5** 审计日志，**§6** 异步深度诊断与升级路由全链路。
 
@@ -54,9 +54,10 @@ fingerprint = 异常级别 + "|APP=" + 目标名 + ";" + 指标特征串
 | `cpuUsage > 0.8` | `HIGH_CPU=X;` | X = `(int)(cpu * 10)`，分桶避免轻微波动（0.91 vs 0.92）产生不同指纹 |
 | `heapUsage > 0.85` | `HIGH_HEAP=X;` | 同 CPU 分桶逻辑 |
 | `gcCountLast5m > 10` | `FREQUENT_GC;` | 疑似内存泄漏 |
+| 以上均无且 `maxRequestSeconds > 5` | `SLOW_REQ;` | 纯延迟信号；避免指纹退化成 `ZERO_QPS` 后被空闲基线门控误降为 normal |
 | 以上均无且 `qpsLast1m == 0 且 cpu >= 0` | `ZERO_QPS;` | 应用假死信号（兜底特征）；cpu>=0 排除指标拉取失败的 -1 哨兵 |
 
-> **ZERO_QPS 只作兜底特征**：已有死锁/阻塞/CPU/堆/GC 等更具体信号时不再附加——否则同一故障会因"最近一分钟恰好有没有流量"在两种指纹间抖动，被状态机拆成两条并发 ACTIVE 事件，心跳、防抖窗口与 5 分钟升级计时全部按指纹分裂。
+> **ZERO_QPS 只作兜底特征**：已有死锁/阻塞/CPU/堆/GC/SLOW_REQ 等更具体信号时不再附加——否则同一故障会因"最近一分钟恰好有没有流量"在两种指纹间抖动，被状态机拆成两条并发 ACTIVE 事件，心跳、防抖窗口与 5 分钟升级计时全部按指纹分裂。
 
 **示例**：死锁场景 → `CRITICAL|APP=aiops-copilot;DEADLOCK;BLOCKED=2;`（伴随 QPS=0 也不改变指纹）
 
@@ -88,20 +89,21 @@ fingerprint = 异常级别 + "|APP=" + 目标名 + ";" + 指标特征串
 ```java
 CompletableFuture<String> future = CompletableFuture.supplyAsync(() ->
         inspectorChatClient.prompt().user(prompt).call().content(), llmCalls);
-return future.get(llmTimeoutSeconds, TimeUnit.SECONDS);  // 默认 45 秒，可经配置覆盖
+return future.get(llmTimeoutSeconds, TimeUnit.SECONDS);  // 默认 90 秒，可经配置覆盖
 ```
 
-- 超时预算：`aiops.inspection.llm-timeout-seconds`（默认 45 = fixedDelay 60 秒的 75%，留余量给指标拉取与解析；多目标部署 Prompt 与输出都更长，实测 2 目标 + 机器负载下 45s 不够，建议 90-150——2026-11-08 双实例实测 49s 的 LLM 轮被 150s 预算吸收）
+- 超时预算：`aiops.inspection.llm-timeout-seconds`（默认 90 秒）。90 秒不再是"60 秒周期的 75%"，而是冷启动/负载尖峰的兜底上界：Prompt 已按"固定规则在 system、指标快照在 user"分层，热态巡检实测 15-16s；90s 只用于兜住冷启动首次加载与模型侧临时卡顿。fixedDelay 语义下，极端一轮最长约 90 + 60 秒才会开始下一轮，这是为稳定性接受的周期抖动；稳定后正常周期仍由 15-16s 的 LLM 耗时 + 60s fixedDelay 决定。
+- **Prompt 前缀缓存（2026-12-08 修复）**：此前 `queryTimestamp` 每轮都变且放在 user prompt 最前面，Ollama prompt cache 前缀命中为 0，每轮全量重算约 1360 token（prompt eval 40.8s），叠加约 5s 生成稳定撞 45s 硬超时。现在固定规则、输出契约、判定口径全部在 `INSPECTION_SYSTEM_PROMPT`，user 消息以固定前缀 `按系统契约判定以下指标快照，只输出 JSON：\n` 开头，时间戳只作为快照数据放在后面；热态 prompt eval 降到可缓存前缀 + 增量 token，实测整轮 15-16s。
 - 跑在专用虚拟线程执行器 `llmCalls` 上而非公共 ForkJoinPool：超时后 `future.cancel(true)` 并不能中断底层 HTTP，被占死的应是廉价虚拟线程，不能落在 commonPool 上饿死其他并行计算
 - 超时后本周期走降级路径，Ollama 侧推理自行结束
 
 **指标拉取超时（2026-09-30 评审补充）**：超时防线不只在 LLM 侧——[PrometheusTool](../src/main/java/com/aiops/aiopscopilot/tool/PrometheusTool.java) 的 RestClient 显式配置连接 2s / 读取 5s 超时（`JdkClientHttpRequestFactory`）。RestClient 默认请求工厂不设超时，Prometheus 挂起（接受连接但不响应）时 `queryScalar` 会永久阻塞；`@Scheduled` 单线程调度器 + fixedDelay 语义下，后续巡检全部静默停摆，监控系统自身悄然死亡且无任何告警。多目标下每目标一个虚拟线程并行采集，不随目标数放大。
 
-**查询并行（2026-11-13 优化）**：一个目标的 8 条 PromQL（6 条默认档语义 + 2 条 QPS 子查询）彼此无依赖，此前**串行**执行意味着采集最坏耗时 = 8 × (连接 2s + 读取 5s) ≈ 56s（黑洞地址实测 40s）——采集阶段就吃掉了整个 60s 巡检周期，LLM 的 45s 预算被前置开销挤到周期之外（当时实测巡检周期被拉到 69s）。改为**并行**发起（每条查询一个虚拟线程，墙钟 = 最慢的一条 ≈ 5-7s）后，采集阶段回到预算内，60s 周期重新成立。并行度 = 每目标 ≤8 条；多目标时总量 = 8 × 目标数，Prometheus 侧自行排队（其默认 `query.max-concurrency=20`）。RestClient / JDK HttpClient / Jackson ObjectMapper 均线程安全。回归见 [PrometheusToolSnapshotTest](../src/test/java/com/aiops/aiopscopilot/tool/PrometheusToolSnapshotTest.java)：用 JDK 内置 HttpServer 起假 Prometheus，给每条查询注入固定延迟，以墙钟断言把"并行"钉死（改回串行会立刻红）。
+**查询并行（2026-11-13 优化）**：一个目标的 8 条 PromQL（6 条默认档语义 + 2 条 QPS 子查询）彼此无依赖，此前**串行**执行意味着采集最坏耗时 = 8 × (连接 2s + 读取 5s) ≈ 56s（黑洞地址实测 40s）——采集阶段就吃掉了整个 60s 巡检周期，当时 45s 预算被前置开销挤到周期之外（当时实测巡检周期被拉到 69s）。改为**并行**发起（每条查询一个虚拟线程，墙钟 = 最慢的一条 ≈ 5-7s）后，采集阶段回到预算内，60s 周期重新成立。并行度 = 每目标 ≤8 条；多目标时总量 = 8 × 目标数，Prometheus 侧自行排队（其默认 `query.max-concurrency=20`）。RestClient / JDK HttpClient / Jackson ObjectMapper 均线程安全。回归见 [PrometheusToolSnapshotTest](../src/test/java/com/aiops/aiopscopilot/tool/PrometheusToolSnapshotTest.java)：用 JDK 内置 HttpServer 起假 Prometheus，给每条查询注入固定延迟，以墙钟断言把"并行"钉死（改回串行会立刻红）。
 
-**框架级重试收紧（2026-11-13 调整，2026-11-14 语义修正）**：Spring AI 默认 `max-attempts=10` + 退避倍率 5 + 退避上限 180s ⇒ 单次失败调用最多重试约 **19 分钟**。本项目自研了超时（巡检 45s / 深度诊断 15min）、阈值降级、推理让路三层防线，框架重试会绕开这三层：巡检超时只中断"等待"，底层虚拟线程继续重试打 Ollama，每分钟新增一个 ⇒ Ollama 挂 1 小时后 60 个僵尸重试线程同时在打，恢复瞬间被淹没（NUM_PARALLEL=1 时更致命）。`application.yml` 收紧为 `spring.ai.retry.max-attempts: 1` + 秒级退避（初始 1s / 倍率 2 / 上限 10s）。**语义注意（2026-11-14 实证）**：该属性经 `SpringAiRetryAutoConfiguration` 映射为 spring-core 7 `RetryPolicy.maxRetries`，即"初次之外的额外尝试次数"——此前配 2 实际是 3 次尝试（jshell 实测 `maxRetries(N)` = 初次 + N 次）；且读超时异常（`ResourceAccessException`）在框架重试白名单内、每次重试重新计时，配 2 时僵死调用最长 16m×3=48 分钟才终结。取 1 后终结上界收敛为 16m×2=32 分钟（让路宽限 `zombie-grace-minutes` 按该上界配置）。
+**框架级重试收紧（2026-11-13 调整，2026-11-14 语义修正）**：Spring AI 默认 `max-attempts=10` + 退避倍率 5 + 退避上限 180s ⇒ 单次失败调用最多重试约 **19 分钟**。本项目自研了超时（巡检 90s / 深度诊断 15min）、阈值降级、推理让路三层防线，框架重试会绕开这三层：巡检超时只中断"等待"，底层虚拟线程继续重试打 Ollama，每分钟新增一个 ⇒ Ollama 挂 1 小时后 60 个僵尸重试线程同时在打，恢复瞬间被淹没（NUM_PARALLEL=1 时更致命）。`application.yml` 收紧为 `spring.ai.retry.max-attempts: 1` + 秒级退避（初始 1s / 倍率 2 / 上限 10s）。**语义注意（2026-11-14 实证）**：该属性经 `SpringAiRetryAutoConfiguration` 映射为 spring-core 7 `RetryPolicy.maxRetries`，即"初次之外的额外尝试次数"——此前配 2 实际是 3 次尝试（jshell 实测 `maxRetries(N)` = 初次 + N 次）；且读超时异常（`ResourceAccessException`）在框架重试白名单内、每次重试重新计时，配 2 时僵死调用最长 16m×3=48 分钟才终结。取 1 后终结上界收敛为 16m×2=32 分钟（让路宽限 `zombie-grace-minutes` 按该上界配置）。
 
-**Ollama 连接级超时（2026-11-13 补充）**：重试收紧防的是"失败后的重试风暴"，但防不了"僵死后的永久挂起"——自动装配的 OllamaApi 用默认请求工厂，**读超时无限**：Ollama 进程僵死（接受连接但不响应）时 `future.get(45s/15min)` 只中断"等待"，`future.cancel` 断不了底层 HTTP，巡检每分钟超时一次 ⇒ 每分钟泄漏 1 个挂死在线程读取上的虚拟线程，只进不出。`AiConfig#ollamaApi`（自定义 Bean 顶替自动装配）给 REST `.call()` 路径装上连接 10s + 读超时 16m（= 深度诊断 15min 硬超时 + 1min 余量：合法推理绝不截断）。注意卡死调用的终结上界是**读超时 × 框架尝试次数**（读超时异常在重试白名单内、每次重试重新计时；`max-attempts=1` 即初次+1 次重试 ⇒ 最长 ≈32 分钟），而非单次读超时 16 分钟（2026-11-14 实证修正）。流式路径（WebClient/SSE）不设此超时：流式增量返回数据，强行设响应超时会误杀长思考的合法停顿。异步超时实测（2026-11-14）：本栈未配置 `spring.mvc.async.request-timeout` 时不会被"30 秒默认值"切断（连续数据流存活 4 分钟、全静默 5 分钟，零 AsyncRequestTimeout），该默认行为随栈版本可能变化，需钉死时可显式配置。
+**Ollama 连接级超时（2026-11-13 补充）**：重试收紧防的是"失败后的重试风暴"，但防不了"僵死后的永久挂起"——自动装配的 OllamaApi 用默认请求工厂，**读超时无限**：Ollama 进程僵死（接受连接但不响应）时 `future.get(90s/15min)` 只中断"等待"，`future.cancel` 断不了底层 HTTP，巡检每分钟超时一次 ⇒ 每分钟泄漏 1 个挂死在线程读取上的虚拟线程，只进不出。`AiConfig#ollamaApi`（自定义 Bean 顶替自动装配）给 REST `.call()` 路径装上连接 10s + 读超时 16m（= 深度诊断 15min 硬超时 + 1min 余量：合法推理绝不截断）。注意卡死调用的终结上界是**读超时 × 框架尝试次数**（读超时异常在重试白名单内、每次重试重新计时；`max-attempts=1` 即初次+1 次重试 ⇒ 最长 ≈32 分钟），而非单次读超时 16 分钟（2026-11-14 实证修正）。流式路径（WebClient/SSE）不设此超时：流式增量返回数据，强行设响应超时会误杀长思考的合法停顿。异步超时实测（2026-11-14）：本栈未配置 `spring.mvc.async.request-timeout` 时不会被"30 秒默认值"切断（连续数据流存活 4 分钟、全静默 5 分钟，零 AsyncRequestTimeout），该默认行为随栈版本可能变化，需钉死时可显式配置。
 
 ### 3.2 降级路径
 
@@ -122,7 +124,9 @@ catch (TimeoutException | Exception):
 
 > **历史说明**：本节早期版本描述的"降级路径调用 fallbackByThreshold 构造与 LLM 等价的 JSON，再走 `handleInspectionResult(..., degraded=true)`"是 2026-10 前的实现——当时降级路径复用模型的 JSON 解析通道。现已改为直接产出判定对象，**JSON 解析只发生在 AI 路径**；降级路径因此不会因模型输出格式问题而误入 parse_error 通道。
 
-**推理让路**：深度诊断有 PENDING/RUNNING 任务时，巡检跳过 LLM 直接走阈值兜底（审计 `DEGRADED|reason=diagnosis_running`，实测单轮让路仅耗时 66ms）。动机：单 Ollama（CPU 推理且 NUM_PARALLEL=1）下 qwen3 巡检与 r1 深度推理并发会互相拖慢——实测 r1 被拖到 15 分钟硬超时、巡检也每轮 45 秒超时（对应 §6.3 的 530 秒争抢实测）。让路是主动调度不是故障：`handleDegraded` 增加 `trackUnavailable` 参数，让路轮**不计入** `trackLlmUnavailable` 的连续失效计数，避免把"r1 在忙"误报成"Ollama 挂了"。控制台的降级行文案因此写"本轮未走 AI"而非"LLM 不可用"（具体原因看审计的 reason）。
+**推理让路**：深度诊断有 PENDING/RUNNING 任务时，巡检跳过 LLM 直接走阈值兜底（审计 `DEGRADED|reason=diagnosis_running`，实测单轮让路仅耗时 66ms）。动机：单 Ollama（CPU 推理且 NUM_PARALLEL=1）下 qwen3 巡检与 r1 深度推理并发会互相拖慢——实测 r1 被拖到 15 分钟硬超时、旧 45s 预算下巡检也每轮超时（对应 §6.3 的 530 秒争抢实测）。让路是主动调度不是故障：`handleDegraded` 增加 `trackUnavailable` 参数，让路轮**不计入** `trackLlmUnavailable` 的连续失效计数，避免把"r1 在忙"误报成"Ollama 挂了"。控制台的降级行文案因此写"本轮未走 AI"而非"LLM 不可用"（具体原因看审计的 reason）。
+
+**盲指标前置闸（2026-12-08）**：Prometheus 不可达或查询失败时，快照可能是 `error` 块，或 5 个阈值指标（`cpuUsage` / `blockedThreads` / `heapUsage` / `qpsLast1m` / `gcCountLast5m`）全部是 `-1` 哨兵的块。此时 qwen 没有任何证据，调用只会烧 CPU；r1 同样没有证据，自动升级只会产生注定失败的诊断。`MetricsObservability` 作为唯一口径：**所有目标都不可观测时，直接记 `blind` / `degraded_blind`，跳过 qwen 与 r1，不把盲轮当 normal 归档存量故障，也不冒充 `parse_error` 去误导排查模型/prompt**。只要还有一个目标有可用指标，就不拦截——局部数据仍可能支持深度分析，缺数据的目标在路由层单独判 unknown。
 
 ### 3.3 阈值兜底规则
 
@@ -195,7 +199,7 @@ Ollama 长期挂掉时每轮只留下一条 WARN 日志与 `degraded_*` 指标�
 17:48:06 巡检开始
 17:48:08 WARN Spring AI Retry count 1
 17:48:18 WARN Spring AI Retry count 2
-17:48:51 WARN [OpsScheduler] LLM 推理超过 45s 未返回，启用阈值兜底
+17:48:51 WARN [OpsScheduler] LLM 推理超过 90s 未返回，启用阈值兜底
 17:48:51 INFO [AIOps 心跳] 故障持续中 | 指纹=CRITICAL|APP=aiops-copilot;DEADLOCK;BLOCKED=2;  ← fallbackByThreshold 识别死锁
 ```
 
@@ -305,6 +309,8 @@ POST /api/diagnosis（人工）──────┘            │ PENDING
 
 | 方法 | 输出 |
 |------|------|
+| `inspectionBlind()` | `巡检\|BLIND\|reason=..\|targets=..`——Prometheus 全不可观测时显式留痕，区别于 `parse_error` 与 `degraded_unknown` |
+| `deepDiagnosisSuppressed()` | `深度诊断\|SUPPRESSED\|trigger=..\|fingerprint=..\|reason=..`——盲指标/无证据时的保护性拦截，区别于队列满或防抖拒绝 |
 | `deepDiagnosisSubmitted()` | `深度诊断\|SUBMITTED\|taskId=..\|trigger=..\|fingerprint=..` |
 | `deepDiagnosisFinished()` | `深度诊断\|END\|...\|result=succeeded/failed\|elapsedMs=..` |
 | `deepDiagnosisRejected()` | `深度诊断\|REJECTED\|trigger=..\|fingerprint=..\|reason=dedup_window_or_inflight/queue_full/manual_reserved_for_auto（仅手动）` |
@@ -315,7 +321,7 @@ POST /api/diagnosis（人工）──────┘            │ PENDING
 
 ### 6.8 测试覆盖
 
-各测试类的用例数与关键验证维度如下（超长验证维度用列表展开，避免表格单元格过长）：
+各测试类的用例数与关键验证维度如下（超长验证维度用列表展开，避免表格单元格过长）。下表按主要测试类列示，个别历史类未列入或为旧计数；**最终总数以 237 个非集成用例（另 2 个集成用例）的全量测试结果为准**。
 
 | 测试类 | 用例数 |
 |--------|--------|
@@ -329,16 +335,22 @@ POST /api/diagnosis（人工）──────┘            │ PENDING
 | [OpsSchedulerExtractJsonTest](../src/test/java/com/aiops/aiopscopilot/service/OpsSchedulerExtractJsonTest.java) | 12 |
 | [OpsSchedulerStatusNormalizeTest](../src/test/java/com/aiops/aiopscopilot/service/OpsSchedulerStatusNormalizeTest.java) | 16 |
 | [PrometheusToolTest](../src/test/java/com/aiops/aiopscopilot/tool/PrometheusToolTest.java) | 15 |
-| [PrometheusToolSnapshotTest](../src/test/java/com/aiops/aiopscopilot/tool/PrometheusToolSnapshotTest.java) | 10 |
+| [PrometheusToolSnapshotTest](../src/test/java/com/aiops/aiopscopilot/tool/PrometheusToolSnapshotTest.java) | 13 |
 | [TargetsPropertiesTest](../src/test/java/com/aiops/aiopscopilot/config/TargetsPropertiesTest.java) | 9 |
-| [OpsAlertReporterTest](../src/test/java/com/aiops/aiopscopilot/service/OpsAlertReporterTest.java) | 4 |
+| [OpsAlertReporterTest](../src/test/java/com/aiops/aiopscopilot/service/OpsAlertReporterTest.java) | 5 |
+| [OpsSchedulerInspectionPromptTest](../src/test/java/com/aiops/aiopscopilot/service/OpsSchedulerInspectionPromptTest.java) | 3 |
+| [OpsSchedulerBlindPreflightTest](../src/test/java/com/aiops/aiopscopilot/service/OpsSchedulerBlindPreflightTest.java) | 1 |
+| [MetricsObservabilityTest](../src/test/java/com/aiops/aiopscopilot/service/MetricsObservabilityTest.java) | 6 |
+| [GlobalExceptionHandlerTest](../src/test/java/com/aiops/aiopscopilot/common/exception/GlobalExceptionHandlerTest.java) | 7 |
+| [ProdSecurityGuardTest](../src/test/java/com/aiops/aiopscopilot/config/ProdSecurityGuardTest.java) | 4 |
+| [HealthCheckControllerTest](../src/test/java/com/aiops/aiopscopilot/controller/HealthCheckControllerTest.java) | 3 |
+| [RequestParamNamesTest](../src/test/java/com/aiops/aiopscopilot/controller/RequestParamNamesTest.java) | 3 |
 | [DebugControllerWiringTest](../src/test/java/com/aiops/aiopscopilot/controller/DebugControllerWiringTest.java) | 4 |
 | [DebugControllerTest](../src/test/java/com/aiops/aiopscopilot/controller/DebugControllerTest.java) | 1 |
-| [GlobalExceptionHandlerTest](../src/test/java/com/aiops/aiopscopilot/common/exception/GlobalExceptionHandlerTest.java) | 6 |
 | [ApiTokenSecurityConfigTest](../src/test/java/com/aiops/aiopscopilot/common/security/ApiTokenSecurityConfigTest.java) | 4 |
 | [RequestLimitsTest](../src/test/java/com/aiops/aiopscopilot/common/web/RequestLimitsTest.java) | 5 |
 | [AiChatControllerTest](../src/test/java/com/aiops/aiopscopilot/controller/AiChatControllerTest.java) | 6 |
-| 其余单测 2 类（明细见下方列表） | 22 |
+| 其余单测 2 类（明细见下方列表） | 23 |
 | integration 集（明细见下方列表） | 2 |
 
 **各测试类关键验证维度**：
@@ -374,22 +386,28 @@ POST /api/diagnosis（人工）──────┘            │ PENDING
 
 - **SnapshotCollectorTest（8 个）**：self 兜底在列/不重复、self BLOCKED>0 挂死锁诊断、多目标采集顺序、业务目标不触发 ThreadMXBean（硬边界）、单目标失败隔离、未知语义键 fail-fast、Error 级采集失败降级为 error 块而非 null 目标块（2026-11-13）
 - **DiagnosisControllerTest（7 个）**：POST 成功 200 返回 PENDING 视图、空白 message 归一化 null、非空白 trim、队列满 503、GET 存在返回终态视图、不存在 404、FAILED 视图带 error
-- **ApiTokenAuthFilterTest（12 个）**：MockHttpServletRequest 纯单测——无凭据/错 token→401 且不放行；Bearer（scheme 大小写不敏感、值首尾空白容忍）、X-API-Key、`?token=`（仅两个 SSE 端点放行，普通端点拒绝）三种方式；空 Bearer 值→401；**context-path 部署按 servletPath 匹配 SSE 白名单（2026-11-13）**、未设 servletPath 时回退 requestURI、带前缀的非 SSE 路径照样 401
+- **ApiTokenAuthFilterTest（12 个）**：MockHttpServletRequest 纯单测——无凭据/错 token→401 且不放行；401 显式带 `WWW-Authenticate: Bearer`（2026-12-08）；Bearer（scheme 大小写不敏感、值首尾空白容忍）、X-API-Key、`?token=`（仅两个 SSE 端点放行，普通端点拒绝）三种方式；空 Bearer 值→401；**context-path 部署按 servletPath 匹配 SSE 白名单（2026-11-13）**、未设 servletPath 时回退 requestURI、带前缀的非 SSE 路径照样 401
 - **KnowledgeIngesterTest（8 个）**：标题提取纯函数（标准标题提取并剥离正文、无标题兜底文件名、文首空行跳过、英文冒号与 trim、单/双引号标题拒绝、空内容兜底）；ingest 接线（mock VectorStore + 真实语料）：新旧 source 双删、切片继承标题 source、标题不入正文
 - **OpsSchedulerExtractJsonTest（12 个）**：反射测 `extractJson`——纯 JSON 透传、```json/```围栏剥离、只有开头围栏、**无换行围栏（```json{...}```，2026-11-13）/无语言标记/无换行+空白组合**、`</think>` 残留剥离、思考段+围栏组合、null→空串、散文原样返回（不做花括号扫描）、围栏后空白 trim
-- **GlobalExceptionHandlerTest（6 个，2026-11-13 新增）**：405/406/415 与坏 JSON 请求体 400 各自返回正确业务码，不再落入 500 兜底；**参数字节非 UTF-8（如 GBK 表单）→ 400**（2026-11-14，实测发现该场景曾误报 500"系统内部错误"）；**客户端断开（SSE 中断）静默完成不回写**（2026-11-14 断连实测：此前落 500 兜底产生 ERROR + handler 二次失败双重噪音）
+- **GlobalExceptionHandlerTest（7 个，2026-11-13 新增）**：405/406/415 与坏 JSON 请求体 400 各自返回正确业务码，不再落入 500 兜底；**参数字节非 UTF-8（如 GBK 表单）→ 400**（2026-11-14，实测发现该场景曾误报 500"系统内部错误"）；**SSE 客户端断开静默完成不回写**（2026-11-14 断连实测：此前落 500 兜底产生 ERROR + handler 二次失败双重噪音）；**普通响应 ClientAbortException 也静默完成**（2026-12-08，避免 Tomcat 客户端提前断开被兜底成"系统未知异常"并二次回写失败）
 - **ApiTokenSecurityConfigTest（4 个，2026-11-13 新增）**：TokenConfigured 条件直读 Environment——未配置/纯空白 token 不装配、含单引号的 SpEL 炸弹 token 正常装配、正常 token 装配
 - **RequestLimitsTest（5 个，2026-11-13 新增）**：checkMessage 消息长度边界（纯单测）——null/空串放行、恰好等于上限放行、超一个字符拒绝（400 业务码含上限值）；**violationMessage 非抛校验（2026-11-14，SSE 端点专用）**——可接受输入返回 null、超限返回与 checkMessage 同文错误文案；运行时 GET query 会先被 Tomcat 的 8KB header 上限拦截，应用层这道边界只能经 POST form body 触达，故以单测钉死而不依赖容器配置
 - **PrometheusToolTest（15 个）**：QPS 减法（正常/基线大于总量钳零/总量缺失哨兵/基线缺失按 0）、`resolvePromql`（默认模板替换 application、覆盖优先且支持占位符、无占位符原样用）、JVM 默认档覆盖除 qpsLast1m 外的全部语义键；反射测 `parseValue`——小数/整数/科学计数法正常解析，NaN（大小写）/空串/脏字符串/null 统一 -1 哨兵（全系统"查询失败"契约）
-- **TargetsPropertiesTest（9 个）**：self 自动在列且不重复、重名/重复 application/指纹分隔符/破坏 PromQL 的字符/空白字段拒绝、自定义目标保留、metrics 防御性不可变拷贝
-- **OpsAlertReporterTest（4 个）**：normal 摘要逐目标列出关键指标（多目标带分隔、单目标无分隔）、缺 targets 块退化为空、error 块透传
+- **TargetsPropertiesTest（9 个）**：self 自动在列且不重复、**self 自动补位后仍对最终列表做 name/application 重名校验（2026-12-08）**、指纹分隔符/破坏 PromQL 的字符/空白字段拒绝、自定义目标保留、metrics 防御性不可变拷贝
+- **OpsAlertReporterTest（5 个）**：normal 摘要逐目标列出关键指标（多目标带分隔、单目标无分隔）、缺 targets 块退化为空、error 块透传；**告警级别固定 Locale.ROOT（tr-TR 下仍为 WARNING）且 modelRawOutput 为空时不输出 debug 占位**（2026-12-08）
+- **OpsSchedulerInspectionPromptTest（3 个，2026-12-08 补测）**：固定规则/JSON 契约/不可信数据声明全在 `INSPECTION_SYSTEM_PROMPT`；user prompt 以固定前缀开头，`queryTimestamp` 只留在快照尾部，规则不得回到动态段（锁 Ollama 前缀缓存）；默认 90s 同时锁代码常量与 `application.yml` 默认值
+- **OpsSchedulerBlindPreflightTest（1 个，2026-12-08 新增）**：全目标指标 -1 时直接收敛 `degraded_blind`，在 `hasInflightTask()`/qwen 调用前短路，r1 不升级
+- **MetricsObservabilityTest（6 个，2026-12-08 新增）**：error/空块、5 项阈值指标全 -1、单个可用指标、全目标不可观测、局部目标可用、非 targets 简化快照六种边界，作为巡检/诊断共用的唯一可观测性口径
+- **ProdSecurityGuardTest（4 个，2026-12-08 补测）**：空 token、空 Milvus 密码、出厂默认密码均拒绝启动；强 token + 强密码正常通过
+- **HealthCheckControllerTest（3 个，2026-12-08 补测）**：错误摘要隐藏 URL/主机名、优先使用根因消息、null 消息回退类名并在 200 字截断
+- **RequestParamNamesTest（3 个，2026-12-08 补测）**：Agent/Diagnosis/Debug 控制器所有 `@RequestParam`/`@PathVariable` 显式声明 name，防止缺 `-parameters` 时 `?message= / ?mb= / ?seconds=` 静默绑定失败
 - **OpsSchedulerStatusNormalizeTest（16 个，2026-11-13 新增）**：status 白名单归一化（契约内三值 / 大小写与首尾空白 / 中文同义词最小映射 / 契约外一律"判不了"）；路由层——契约外 status 与缺失 status 均不报 ERROR 告警、不建事件、不污染状态机；对照组（normal 仍静默、critical 仍照常告警）；"判不了"的目标其存量事件不被误归档（没判出来 ≠ 已恢复）；**判不了但硬信号命中仍由 AI 漏报兜底接住**（BLOCKED>0 → critical、CPU>90% → warning 两条都验；"没说话"不能让死锁漏报一整轮）；全部目标判不了（含兜底未命中）走 parse_error 通道（连续 2 轮升级深度诊断）；部分目标判不了时轮级状态取 unknown；**AI 路径空闲基线门控（2026-11-14）**——AI 判 warning 但从未观测到流量且指纹纯 ZERO_QPS 时降为 normal（不报、不建事件，实测空闲环境曾 9 分钟才自愈），对照组：观测过流量后归零照常告警（防"空闲误报"修复引入"假死漏报"）；门控压下的 warning+low 不唤醒深度诊断（防空闲环境按防抖周期反复唤醒 r1）
 - **DebugControllerWiringTest（4 个，2026-11-13 新增）**：ApplicationContextRunner 验证 `@Profile("dev")` + `@ConditionalOnProperty(aiops.debug.enabled)` 双重门控的四种组合——dev+开启装配（演练形态）、dev 未开启不装配（默认安全形态）、prod 误开仍不装配、无 profile 误开仍不装配
 - **DebugControllerTest（1 个，2026-11-13 新增）**：直接 new 不起 Spring 容器，与 WiringTest 互补（后者锁装配门控，本类锁端点行为）——cpu-spike 入参钳制（seconds 超上限钳到 60）与代数终止（reset 递增 generation 让自旋线程退出，测试 JVM 不留后台自旋线程）；deadlock/slow-request 按设计留作演练手册的人工验证项，不进秒级单测集
 - **AiChatControllerTest（6 个，2026-11-14 新增）**：两个流式端点（/api/ai/chat、/api/ai/rag/stream）的输入契约——缺参与超长消息均以首个 `[ERROR]` 事件返回而非同步抛异常（EventSource 固定 Accept: text/event-stream，同步异常经全局异常器产出 JSON Result 会因内容协商失败退化为容器 406 裸错误）；**SSE 心跳（2026-11-14 断连实测后新增）**——静默期每 15s 一条注释行事件（无 data 字段、EventSource 按规范忽略），数据完成即停（不拖延收尾）；直接 new 不起 Spring 容器
-- **PrometheusToolSnapshotTest（10 个，2026-11-13 新增）**：用 JDK 内置 HttpServer 起假 Prometheus（不引新依赖、不需真实基础设施）——默认档 7 条语义键全部回填且 QPS = 总速率 − actuator 基线、每条查询带 application 标签过滤、URL 编码路径未退化（服务端解出的 PromQL 原文含双引号标签值）、显式留空语义记 -1 哨兵且不发查询（qpsLast1m 留空时只发 6 条默认语义、减法子查询一并跳过）、自定义 QPS 走单查询跳过减法、8 条查询并行（注入固定延迟后以墙钟断言钉死，改回串行会立刻红）、**跨实例聚合形态**——CPU/BLOCKED 外层 max、堆分代 max by (id)、actuator 基线 sum(rate(...))、**被动模式查询缓存**——TTL 内重复查询只发一次 HTTP、过期重发且不同 PromQL 互相独立
-- **其余 22 个**：IncidentStoreTest 17（指纹/状态机/按目标归档隔离/反射兜底/durationOf/TTL 过期/并发防丢失更新；**与评估集 F1/F3 重复的 2 条兜底用例已于 2026-11-13 去重删除**，死锁与 QPS 假死完整场景以 FaultInjectionEvaluationTest 为单一事实来源）+ FaultInjectionEvaluationTest 5（5 类注入的确定性回归）
+- **PrometheusToolSnapshotTest（13 个，2026-11-13 新增）**：用 JDK 内置 HttpServer 起假 Prometheus（不引新依赖、不需真实基础设施）——默认档 7 条语义键全部回填且 QPS = 总速率 − actuator 基线、每条查询带 application 标签过滤、URL 编码路径未退化（服务端解出的 PromQL 原文含双引号标签值）、显式留空语义记 -1 哨兵且不发查询（qpsLast1m 留空时只发 6 条默认语义、减法子查询一并跳过）、自定义 QPS 走单查询跳过减法、8 条查询并行（注入固定延迟后以墙钟断言钉死，改回串行会立刻红）、**跨实例聚合形态**——CPU/BLOCKED 外层 max、堆分代 max by (id)、actuator 基线 sum(rate(...))、**被动模式查询缓存**——TTL 内重复查询只发一次 HTTP、过期重发且不同 PromQL 互相独立；**2026-12-08 补测**——TTL 从查询完成时刻起算（慢查询不提前过期）、缓存超 256 条时逐条淘汰且保留刚插入条目（不整表清空）、null/空白 PromQL 返回结构化错误且不发 HTTP
+- **其余 23 个**：IncidentStoreTest 18（指纹/状态机/按目标归档隔离/反射兜底/durationOf/TTL 过期/并发防丢失更新；SLOW_REQ 慢请求指纹单独覆盖；**与评估集 F1/F3 重复的 2 条兜底用例已于 2026-11-13 去重删除**，死锁与 QPS 假死完整场景以 FaultInjectionEvaluationTest 为单一事实来源）+ FaultInjectionEvaluationTest 5（5 类注入的确定性回归，F4 慢请求指纹同步断言 `SLOW_REQ`）
 - **integration 集（2 个，`gradle integrationTest` 触发）**：AiopsCopilotApplicationTests 1（Spring 装配冒烟，**需 Milvus 可达**：客户端 bean 创建即建 gRPC 连接）+ VirtualThreadVsThreadPoolBenchmarkTest 1（虚拟线程演示基准——墙钟断言在负载下偶发红，不进秒级单测集）
 
-> 合计 **207** 个用例（205 单测 + 2 集成；单测集 2026-11-14 `clean test` 全量全绿）。单测集全部不起容器（反射/动态代理伪 ChatClient/Mockito/真实 record 夹具四种手法），均不依赖外部服务；集成集含需 Milvus 的装配冒烟与不依赖基础设施的演示基准。单测集由 [.github/workflows/ci.yml](../.github/workflows/ci.yml) 在 push/PR 时自动执行（2026-11-13 新增；集成集按分层设计不进 CI，见 build.gradle 注释）。
+> 合计 **237** 个非集成用例（另 2 个集成用例；单测集 2026-12-08 全量全绿）。单测集全部不起容器（反射/动态代理伪 ChatClient/Mockito/真实 record 夹具四种手法），均不依赖外部服务；集成集含需 Milvus 的装配冒烟与不依赖基础设施的演示基准。单测集由 [.github/workflows/ci.yml](../.github/workflows/ci.yml) 在 push/PR 时自动执行（2026-11-13 新增；集成集按分层设计不进 CI，见 build.gradle 注释）。
 

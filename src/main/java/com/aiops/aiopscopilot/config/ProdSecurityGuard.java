@@ -16,7 +16,7 @@ import org.springframework.stereotype.Component;
  * 校验项：
  * <ol>
  *   <li>AIOPS_API_TOKEN 必须非空——否则 /api/** 全部无鉴权</li>
- *   <li>Milvus 密码不得为知名默认值 'milvus'——向量库含企业知识库，弱凭据即数据泄露</li>
+ *   <li>Milvus 密码必须非空且不得为知名默认值 'milvus'——向量库含企业知识库，弱凭据即数据泄露</li>
  * </ol>
  * 用构造器校验而非 ApplicationRunner：bean 创建阶段即失败，启动日志最前部可见原因。
  */
@@ -33,9 +33,10 @@ public class ProdSecurityGuard {
             throw new IllegalStateException(
                     "prod 环境必须设置 AIOPS_API_TOKEN（/api/** 鉴权令牌），拒绝以无鉴权状态启动");
         }
-        if (MILVUS_DEFAULT_PASSWORD.equals(milvusPassword)) {
+        if (milvusPassword == null || milvusPassword.isBlank()
+                || MILVUS_DEFAULT_PASSWORD.equals(milvusPassword)) {
             throw new IllegalStateException(
-                    "prod 环境必须通过 MILVUS_PASSWORD 修改 Milvus 默认密码，拒绝以出厂凭据启动");
+                    "prod 环境必须通过 MILVUS_PASSWORD 设置非空且非出厂默认的密码，拒绝以弱凭据启动");
         }
     }
 }

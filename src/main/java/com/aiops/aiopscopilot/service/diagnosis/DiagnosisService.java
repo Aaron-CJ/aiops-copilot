@@ -24,6 +24,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import com.aiops.aiopscopilot.common.audit.AuditLogger;
+import com.aiops.aiopscopilot.service.MetricsObservability;
 import com.aiops.aiopscopilot.service.MetricsService;
 import com.aiops.aiopscopilot.service.OpsAlertReporter;
 import com.aiops.aiopscopilot.service.SnapshotCollector;
@@ -63,15 +64,22 @@ public class DiagnosisService {
     private final int maxFinishedTasks;
 
     /**
-     * 队列为自动升级预留的槽位数：容量的 1/4、至少 1（2026-11-13）。
+     * 队列为自动升级预留的槽位数：通常为容量的 1/4、至少 1（2026-11-13），
+     * 但不超过 {@code capacity - 1}。
      * <p>
      * 手动提交（POST /api/diagnosis）是无防抖、无频率限制的旁路，不预留时一个脚本
      * 可瞬间填满队列，之后<b>所有自动升级被 queue_full 拒绝</b>——4.3 升级链路静默失效，
      * 只剩 {@code aiops_diagnosis_rejected_total{reason="queue_full"}} 计数增长。
-     * 预留后手动提交在空闲槽位不足时先被拒（503），自动升级永远有槽可用。
+     * 预留后手动提交在空闲槽位不足时先被拒（503），容量至少为 2 时自动升级始终有槽。
+     * <p>
+     * 容量为 1 时无法同时满足“手动入口”和“自动升级预留”：本实现返回 0，优先保证
+     * 手动入口可用；此时自动升级只能在队列空闲时入队，手动任务占满唯一槽位后会被
+     * queue_full 拒绝。这是容量 1 的明确取舍，不适用于默认容量 20。
      */
     private int reservedAutoSlots() {
-        return Math.max(1, queueCapacity / 4);
+        // 容量为 1 时不能再"至少预留 1 个"——那会把手动阈值算成 0，人工诊断永远 503。
+        // 上限仍是容量的 1/4（至少 1），但绝不超过 capacity-1，保证至少有一个手动入口。
+        return Math.min(Math.max(0, queueCapacity - 1), Math.max(1, queueCapacity / 4));
     }
 
     private final ChatClient deepModel;
@@ -179,8 +187,21 @@ public class DiagnosisService {
      * @return 已入队任务；理论上仅在队列满时返回 null
      */
     public DiagnosisTask submitManual(String note) {
+        // 先做限流预检再采集快照：被预留策略拒绝的请求不该先付一轮 Prometheus 采集代价。
+        if (!hasManualCapacity()) {
+            metricsService.recordDiagnosisRejected(DiagnosisTask.Trigger.MANUAL, "manual_reserved_for_auto");
+            audit.deepDiagnosisRejected(DiagnosisTask.Trigger.MANUAL,
+                    DiagnosisTask.Trigger.MANUAL, "manual_reserved_for_auto");
+            log.warn("[DiagnosisService] 手动深度诊断被限流：需为自动升级保留 {} 个槽位（pending={}，容量={}）",
+                    reservedAutoSlots(), pendingTaskIds.size(), queueCapacity);
+            return null;
+        }
         Map<String, Object> snapshot = snapshotCollector.collect();
         return enqueue(DiagnosisTask.Trigger.MANUAL, DiagnosisTask.Trigger.MANUAL, snapshot, note, false);
+    }
+
+    private synchronized boolean hasManualCapacity() {
+        return pendingTaskIds.size() < queueCapacity - reservedAutoSlots();
     }
 
     /**
@@ -190,6 +211,16 @@ public class DiagnosisService {
      */
     public DiagnosisTask submitEscalated(String trigger, String fingerprint,
                                          Map<String, Object> snapshot, String note) {
+        // 自动升级的最后一道保险：所有目标指标都是 -1/error 时，r1 没有证据可分析，
+        // 只会把 CPU 推理烧满、再把巡检拖进 diagnosis_running 让路。手动提交不走本方法，
+        // 运维仍可在明确知情时主动发起深度诊断（submitManual）。
+        if (MetricsObservability.isSnapshotUnobservable(snapshot)) {
+            metricsService.recordDiagnosisSuppressed(trigger, "metrics_unobservable");
+            audit.deepDiagnosisSuppressed(trigger, fingerprint, "metrics_unobservable");
+            log.warn("[DiagnosisService] 自动深度诊断被抑制：指标快照全部不可观测（-1/error），"
+                    + "trigger={} fp={}；不调用 r1，等待指标恢复", trigger, fingerprint);
+            return null;
+        }
         return enqueue(trigger, fingerprint, snapshot, note, true);
     }
 
@@ -341,7 +372,7 @@ public class DiagnosisService {
         try {
             audit.deepDiagnosisFinished(taskId, task.trigger(), task.fingerprint(), result, elapsed);
             metricsService.recordDiagnosis(task.trigger(), result, elapsed);
-            reporter.logDeepReport(task, System.currentTimeMillis() - start);
+            reporter.logDeepReport(task, elapsed);
         } catch (RuntimeException e) {
             // 任务已终态，簿记失败只损失一条审计/指标/控制台输出，不影响任务结果与 worker 存活
             log.error("[DiagnosisService] 任务终态后的簿记失败 taskId={} status={}", taskId, task.status(), e);

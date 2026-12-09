@@ -155,7 +155,7 @@ public class DebugController {
      * @param mb 单次保留的 MB 数（1..1024，超出堆上限会分配失败并提示）
      */
     @GetMapping("/memory-leak")
-    public String memoryLeak(@RequestParam(defaultValue = "100") int mb) {
+    public String memoryLeak(@RequestParam(name = "mb", defaultValue = "100") int mb) {
         int safeMb = Math.clamp(mb, 1, 1024);
         try {
             byte[] chunk = new byte[safeMb * 1024 * 1024];
@@ -200,7 +200,7 @@ public class DebugController {
      * @param seconds 挂起秒数（1..300）
      */
     @GetMapping("/slow-request")
-    public String slowRequest(@RequestParam(defaultValue = "45") int seconds) throws InterruptedException {
+    public String slowRequest(@RequestParam(name = "seconds", defaultValue = "45") int seconds) throws InterruptedException {
         int safeSeconds = Math.clamp(seconds, 1, 300);
         Thread.sleep(safeSeconds * 1000L);
         return "慢请求完成，耗时 " + safeSeconds + " 秒。maxRequestSeconds 已被推高"
@@ -218,8 +218,8 @@ public class DebugController {
      * @param threads 自旋线程数（0=处理器核数，上限 64）
      */
     @GetMapping("/cpu-spike")
-    public String cpuSpike(@RequestParam(defaultValue = "5") int seconds,
-                           @RequestParam(defaultValue = "0") int threads) {
+    public String cpuSpike(@RequestParam(name = "seconds", defaultValue = "5") int seconds,
+                           @RequestParam(name = "threads", defaultValue = "0") int threads) {
         int safeSeconds = Math.clamp(seconds, 1, 60);
         int n = threads <= 0 ? Runtime.getRuntime().availableProcessors() : Math.min(threads, 64);
         long generation = cpuSpikeGeneration.incrementAndGet();

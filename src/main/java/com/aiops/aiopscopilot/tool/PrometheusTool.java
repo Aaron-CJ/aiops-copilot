@@ -5,9 +5,10 @@ import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
-import java.time.LocalDateTime;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -65,7 +66,7 @@ public class PrometheusTool {
      * 查询失败（error/-1）同样缓存——故障期缓存天然限流，避免模型重试风暴打挂半死的 Prometheus。
      */
     private final Duration queryCacheTtl;
-    /** 缓存条目数上限（防御性）：不同 PromQL 无限增长时先淘汰过期项，仍超限整体清空 */
+    /** 缓存条目数上限（防御性）：不同 PromQL 无限增长时先淘汰过期项，仍超限逐条淘汰（近似随机序，非 LRU） */
     private static final int QUERY_CACHE_MAX_ENTRIES = 256;
     private final Map<String, CachedResult> queryCache = new ConcurrentHashMap<>();
 
@@ -155,14 +156,27 @@ public class PrometheusTool {
     @Tool(description = "查询 Prometheus 时序指标。传入 PromQL 表达式（如 rate(http_server_requests_seconds_count[1m])），"
             + "返回当前时刻的指标值与标签。当用户询问 QPS、CPU、内存、延迟、线程数等需要历史/时序数据的运维问题时调用此工具。")
     public Map<String, Object> queryMetric(String promql) {
+        if (promql == null || promql.isBlank()) {
+            // 模型可能给出 null/空白参数；ConcurrentHashMap.get(null) 会直接 NPE，
+            // 工具层必须把它收敛成结构化错误，而不是让整轮对话 500。
+            Map<String, Object> invalid = new LinkedHashMap<>();
+            invalid.put("promql", promql == null ? "" : promql);
+            invalid.put("samples", List.of());
+            invalid.put("count", 0);
+            invalid.put("error", "PromQL 不能为空");
+            return invalid;
+        }
         long now = System.currentTimeMillis();
         CachedResult cached = queryCache.get(promql);
         if (cached != null && now < cached.expiresAtEpochMs()) {
             return cached.result();
         }
         Map<String, Object> result = queryMetricUncached(promql);
-        queryCache.put(promql, new CachedResult(result, now + queryCacheTtl.toMillis()));
-        evictQueryCache(now);
+        // TTL 从查询完成时刻起算：若从查询前起算，一次 5s 的查询会把 15s TTL
+        // 实际缩短成 10s，故障期缓存限流效果打折。
+        long completedAt = System.currentTimeMillis();
+        queryCache.put(promql, new CachedResult(result, completedAt + queryCacheTtl.toMillis()));
+        evictQueryCache(completedAt);
         return result;
     }
 
@@ -194,14 +208,16 @@ public class PrometheusTool {
         return result;
     }
 
-    /** 缓存条目超限时先淘汰过期项，仍超限整体清空（兜底，防不同 PromQL 无限增长） */
+    /** 缓存条目超限时先淘汰过期项，仍超限逐条淘汰（不能 clear 全清：会把刚插入的条目也清掉，瞬时放大并发查询） */
     private void evictQueryCache(long now) {
         if (queryCache.size() <= QUERY_CACHE_MAX_ENTRIES) {
             return;
         }
         queryCache.entrySet().removeIf(e -> now >= e.getValue().expiresAtEpochMs());
-        if (queryCache.size() > QUERY_CACHE_MAX_ENTRIES) {
-            queryCache.clear();
+        Iterator<Map.Entry<String, CachedResult>> it = queryCache.entrySet().iterator();
+        while (queryCache.size() > QUERY_CACHE_MAX_ENTRIES && it.hasNext()) {
+            it.next();
+            it.remove();
         }
     }
 
@@ -224,7 +240,7 @@ public class PrometheusTool {
      */
     public Map<String, Object> querySnapshot(MonitoredTarget target) {
         Map<String, Object> snapshot = new LinkedHashMap<>();
-        snapshot.put("queryTimestamp", LocalDateTime.now().toString());
+        snapshot.put("queryTimestamp", Instant.now().toString());
 
         // ① 计划阶段（纯计算，无 IO）：语义键 → PromQL。显式留空的覆盖 = 无此语义，不进计划
         Map<String, String> plan = new LinkedHashMap<>();

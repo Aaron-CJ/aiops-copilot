@@ -57,6 +57,13 @@ public class TargetsProperties {
             out.add(t);
         }
         if (!selfPresent) {
+            // self 是循环后追加的，必须重新走一遍唯一性校验：否则用户配置一个
+            // name=selfApplication 但 application 不同的目标时，会自动补出第二个同名目标，
+            // SnapshotCollector 以 name 为键 → 其中一个应用被静默覆盖、永远不被巡检。
+            require(names.add(selfApplication),
+                    "监控目标 name 重复: " + selfApplication + "（self 自动补位与用户配置冲突）");
+            require(applications.add(selfApplication),
+                    "监控目标 application 重复: " + selfApplication + "（self 自动补位与用户配置冲突）");
             out.addFirst(new MonitoredTarget(selfApplication, selfApplication, null));
         }
         return List.copyOf(out);

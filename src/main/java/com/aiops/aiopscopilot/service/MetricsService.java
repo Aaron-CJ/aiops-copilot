@@ -25,10 +25,11 @@ public class MetricsService {
     /**
      * 记录一次智能巡检结果。
      *
-     * @param status     巡检状态：normal / warning / critical / unknown / error / parse_error；
+     * @param status     巡检状态：normal / warning / critical / unknown / blind / error / parse_error；
      *                   降级路径（fallbackByThreshold）产出时带 degraded_ 前缀
-     *                   （degraded_normal / degraded_warning / degraded_parse_error 等），
-     *                   便于在 Prometheus 中按前缀聚合降级率
+     *                   （degraded_normal / degraded_warning / degraded_blind / degraded_parse_error 等），
+     *                   便于在 Prometheus 中按前缀聚合降级率。blind 表示所有目标指标都不可观测，
+     *                   不是"正常"，也不是模型解析失败
      * @param durationMs 巡检耗时（毫秒）
      */
     public void recordInspection(String status, long durationMs) {
@@ -70,7 +71,7 @@ public class MetricsService {
      * 记录一次 RAG 知识库检索。
      *
      * @param hit        是否命中（检索到相关片段）
-     * @param chunkCount 返回的文本片段数
+     * @param chunkCount 实际拼入上下文的片段数（候选经空白剔除/超长截断后可能少于候选数）
      * @param durationMs 检索耗时（毫秒）
      */
     public void recordRAGRetrieval(boolean hit, int chunkCount, long durationMs) {
@@ -99,10 +100,25 @@ public class MetricsService {
      * 记录一次深度诊断提交被拒。
      *
      * @param trigger 升级触发原因
-     * @param reason  拒绝原因：dedup_window_or_inflight（防抖）/ queue_full（队列满）
+     * @param reason  拒绝原因：dedup_window_or_inflight（防抖）/ queue_full（队列满）/ manual_reserved_for_auto（保留给自动升级）
      */
     public void recordDiagnosisRejected(String trigger, String reason) {
         meterRegistry.counter("aiops_diagnosis_rejected_total",
+                "trigger", trigger, "reason", reason).increment();
+    }
+
+    /**
+     * 记录一次自动深度诊断因"指标全部不可观测"被保护性抑制。
+     * <p>
+     * 与 {@link #recordDiagnosisRejected} 分开计数：拒绝是队列/防抖等流量控制，
+     * 抑制是"没有证据、不该让 r1 烧 CPU"的语义保护。两者混在同一标签里会让
+     * 运维误以为队列配置有问题。
+     *
+     * @param trigger 升级触发原因
+     * @param reason  抑制原因（当前固定为 metrics_unobservable）
+     */
+    public void recordDiagnosisSuppressed(String trigger, String reason) {
+        meterRegistry.counter("aiops_diagnosis_suppressed_total",
                 "trigger", trigger, "reason", reason).increment();
     }
 }

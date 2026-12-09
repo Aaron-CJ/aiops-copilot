@@ -18,7 +18,7 @@ Prometheus ──抓取── /actuator/prometheus（自指监控：AI 能查到
 SnapshotCollector（每 60s：对目标列表并行采集 7 条核心指标/目标；self 的
                    BLOCKED>0 时 ThreadMXBean 死锁二级诊断；self 永远在列）
      ▼
-OpsScheduler ── qwen3:8b 关思考链（默认 45s 超时，可配置）── 严格 JSON：逐目标 status/rootCause/suggestion
+OpsScheduler ── qwen3:8b 关思考链（默认 90s 超时，可配置）── 严格 JSON：逐目标 status/rootCause/suggestion
      ├─ LLM 超时/挂掉 → 硬阈值降级兜底（连续 3 轮 → 显式 LLM_UNAVAILABLE 告警）
      ├─ 深度诊断运行 → 主动让路（跳过 LLM 走兜底，不计时失效）
      ├─ normal → 该目标事件连续 3 轮 normal 自动 RESOLVED 归档
@@ -56,8 +56,11 @@ aiops:
 前置：JDK 21、Docker Desktop、Ollama。
 
 ```powershell
-# 1. 起 Milvus 栈（milvus + etcd + minio + attu + prometheus 共 5 个容器）
+# 1. 起 Milvus 栈（milvus + etcd + minio + attu 共 4 个容器）
 docker compose -f docker/milvus-standalone-docker-compose.yml up -d
+#    Prometheus 不在该 compose 内：使用独立容器 aiops-prometheus（9090）
+#    已存在时执行下面的幂等脚本，确保 restart=unless-stopped 且已就绪
+powershell -NoProfile -File scripts/ensure_prometheus_restart.ps1
 # 2. 拉三个模型
 ollama pull qwen3:8b ; ollama pull deepseek-r1:8b ; ollama pull bge-m3
 # 3. 启动应用（默认 dev profile；Milvus 必须先就位——客户端 bean 创建即建 gRPC 连接）
@@ -71,7 +74,7 @@ curl http://localhost:8080/api/health/check
 ## 测试
 
 ```powershell
-./gradlew test              # 205 个单元测试，秒级、零基础设施依赖（CI 自动执行：.github/workflows/ci.yml）
+./gradlew test              # 237 个单元测试，秒级、零基础设施依赖（CI 自动执行：.github/workflows/ci.yml）
 ./gradlew integrationTest   # Spring 装配冒烟（需 Milvus 在线）+ 虚拟线程演示基准
 ```
 
@@ -95,14 +98,16 @@ curl http://localhost:8080/api/health/check
 | `GET /api/ai/chat?message=` | 自由对话（SSE 流式，deepseek-r1 思考段以 `<think>...</think>` 包裹推送、与正式回答区分渲染；EventSource 可用 `?token=` 传鉴权） |
 | `GET /api/test` | 运行时自检：确认 Tomcat 请求线程已切换为虚拟线程（`isVirtual` 字段） |
 | `POST /api/diagnosis` | 手动提交深度诊断；`GET /api/diagnosis/{taskId}` 轮询结果 |
-| `GET /api/health/check` | 依赖一键自检（部署后先跑这个） |
+| `GET /api/health/check` | 依赖一键自检（部署后先跑这个）；DOWN 项错误摘要会隐藏 URL/主机名，避免泄露内网拓扑 |
 | `GET /api/debug/*` | 故障注入夹具（dev profile + `AIOPS_DEBUG_ENABLED=true` 双重门控，默认关；生产 404），用例见评估手册 |
 
 ## 生产部署要点
 
-- 环境变量：`SPRING_PROFILES_ACTIVE=prod`、`AIOPS_API_TOKEN`（必填）、`MILVUS_PASSWORD`（不得为出厂默认
-  `milvus`）——缺失或为默认值时 **拒绝启动**（`ProdSecurityGuard` fail-fast 自检）；评估演练才需要
+- 环境变量：`SPRING_PROFILES_ACTIVE=prod`、`AIOPS_API_TOKEN`（必填）、`MILVUS_PASSWORD`（不得为空或出厂默认
+  `milvus`）——缺失、为空或为默认值时 **拒绝启动**（`ProdSecurityGuard` fail-fast 自检）；评估演练才需要
   `AIOPS_DEBUG_ENABLED=true`（故障注入端点默认关）。全部可调参数见
   [application.yml](src/main/resources/application.yml) 注释；
+- API 鉴权：配置 `AIOPS_API_TOKEN` 后 `/api/**` 需 `Authorization: Bearer` 或 `X-API-Key`；401 响应显式带
+  `WWW-Authenticate: Bearer`（RFC 7235），便于标准 HTTP 客户端/网关识别；
 - 单实例红线：IncidentStore / DiagnosisService 都在进程内存，横向扩容前必须先外置状态（演进路径见白皮书第五章）；
 - 镜像构建：仓库根目录 `Dockerfile`（多阶段构建，非 root 运行，`docker/volumes/` 与日志不入镜像）。

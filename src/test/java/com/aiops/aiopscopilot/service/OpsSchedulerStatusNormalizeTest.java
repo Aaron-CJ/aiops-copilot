@@ -49,6 +49,14 @@ class OpsSchedulerStatusNormalizeTest {
             "cpuUsage", 0.0, "heapUsage", 0.15, "qpsLast1m", 0.0,
             "blockedThreads", 0.0, "gcCountLast5m", 0.0, "maxRequestSeconds", 0.1);
 
+    /** Prometheus 全挂时 SnapshotCollector 的产物：所有指标都是 -1 哨兵 */
+    private static final Map<String, Object> UNOBSERVABLE_BLOCK = Map.of(
+            "cpuUsage", -1.0, "heapUsage", -1.0, "qpsLast1m", -1.0,
+            "blockedThreads", -1.0, "gcCountLast5m", -1.0, "maxRequestSeconds", -1.0);
+
+    /** 整轮采集异常：只有 error 字段，没有可判定指标 */
+    private static final Map<String, Object> ERROR_BLOCK = Map.of("error", "prometheus unreachable");
+
     private IncidentStore incidentStore;
     private OpsAlertReporter reporter;
     private SimpleMeterRegistry registry;
@@ -66,7 +74,7 @@ class OpsSchedulerStatusNormalizeTest {
         scheduler = new OpsScheduler(null, null, reporter, metricsService,
                 incidentStore, new AuditLogger(), diagnosisService, 45);
         handleMethod = OpsScheduler.class.getDeclaredMethod(
-                "handleInspectionResult", String.class, Map.class, long.class, boolean.class);
+                "handleInspectionResult", String.class, Map.class, long.class);
         handleMethod.setAccessible(true);
     }
 
@@ -135,6 +143,8 @@ class OpsSchedulerStatusNormalizeTest {
         verify(reporter, never()).report(anyString(), anyString(), anyString(),
                 anyString(), anyString(), any(), anyString());
         assertEquals(0, incidentStore.activeCount());
+        assertEquals(1.0, registry.get("aiops_inspection_status_invalid_total")
+                .tag("target", SELF).counter().count(), "漏 status 也应计入契约外 status 指标");
     }
 
     /** 对照组：契约内的 normal 不报、不建事件（确认上两条不是"因为啥都不做所以通过"） */
@@ -167,9 +177,12 @@ class OpsSchedulerStatusNormalizeTest {
                 + "\"summary\":\"CPU 打满\",\"rootCause\":\"CPU 持续 95%\",\"suggestion\":\"扩容或限流\"}]}");
         assertEquals(1, incidentStore.activeCount());
 
-        // 下一轮模型给出契约外 status → 该目标"判不了"，事件必须保持 ACTIVE 而非被归档
-        handle("{\"targets\":[{\"name\":\"" + SELF + "\",\"status\":\"ok\",\"confidence\":\"high\","
-                + "\"summary\":\"一切正常\",\"rootCause\":\"N/A\",\"suggestion\":\"N/A\"}]}");
+        // 连续三轮模型给出契约外 status → 该目标始终"判不了"，事件必须一直保持 ACTIVE。
+        // 只跑一轮时 logResolved 本来就不可能触发，断言等于没测。
+        for (int round = 0; round < 3; round++) {
+            handle("{\"targets\":[{\"name\":\"" + SELF + "\",\"status\":\"ok\",\"confidence\":\"high\","
+                    + "\"summary\":\"一切正常\",\"rootCause\":\"N/A\",\"suggestion\":\"N/A\"}]}");
+        }
 
         assertEquals(1, incidentStore.activeCount(), "\"判不了\"不等于\"已恢复\"，存量事件必须保持 ACTIVE");
         verify(reporter, never()).logResolved(any());
@@ -249,6 +262,54 @@ class OpsSchedulerStatusNormalizeTest {
         verify(reporter, times(1)).report(startsWith("WARNING|APP=app-2;"), eq("warning"),
                 anyString(), anyString(), anyString(), any(), anyString());
         assertEquals(1, incidentStore.activeCount(), "只有 app-2 应有事件");
+        // 轮级状态必须如实记为 unknown：否则监控上看不出"这一轮有目标没判出来"
+        assertEquals(1.0, registry.get("aiops_inspection_total")
+                .tag("status", "unknown").counter().count(),
+                "部分目标判不了的轮次必须记 unknown");
+    }
+
+    // ==================== B2. 可观测性闸门：指标全 -1 / error 块不得归档存量事件 ====================
+
+    /**
+     * P0 回归：Prometheus 全挂（5 个阈值指标全 -1）、Ollama 仍活着时，模型会被 Prompt
+     * 引导答 normal。修复前 normal 进入 normalTargets，连续 3 轮把仍在持续的故障
+     * 归档为 RESOLVED——监控盲区被伪装成"一切正常"。修复后必须判 unknown：
+     * 不新建事件、不归档存量事件。
+     */
+    @Test
+    void allMetricsMinusOneCannotResolveExistingIncident() throws Exception {
+        handle("{\"targets\":[{\"name\":\"" + SELF + "\",\"status\":\"critical\",\"confidence\":\"high\","
+                + "\"summary\":\"CPU 打满\",\"rootCause\":\"CPU 持续 95%\",\"suggestion\":\"扩容或限流\"}]}");
+        assertEquals(1, incidentStore.activeCount(), "先建立 ACTIVE 事件");
+
+        String normalReply = "{\"targets\":[{\"name\":\"" + SELF + "\",\"status\":\"normal\","
+                + "\"confidence\":\"high\",\"summary\":\"各项指标正常\","
+                + "\"rootCause\":\"N/A\",\"suggestion\":\"N/A\"}]}";
+        for (int round = 1; round <= 3; round++) {
+            handleMulti(normalReply, Map.of(SELF, UNOBSERVABLE_BLOCK));
+        }
+
+        assertEquals(1, incidentStore.activeCount(),
+                "指标全 -1 的轮次不得把存量故障归档为已恢复");
+        verify(reporter, never()).logResolved(any());
+    }
+
+    /** error 块与全 -1 同等处置：无法观测 ≠ 已恢复 */
+    @Test
+    void errorBlockCannotResolveExistingIncident() throws Exception {
+        handle("{\"targets\":[{\"name\":\"" + SELF + "\",\"status\":\"critical\",\"confidence\":\"high\","
+                + "\"summary\":\"CPU 打满\",\"rootCause\":\"CPU 持续 95%\",\"suggestion\":\"扩容或限流\"}]}");
+        assertEquals(1, incidentStore.activeCount());
+
+        String normalReply = "{\"targets\":[{\"name\":\"" + SELF + "\",\"status\":\"normal\","
+                + "\"confidence\":\"high\",\"summary\":\"各项指标正常\","
+                + "\"rootCause\":\"N/A\",\"suggestion\":\"N/A\"}]}";
+        for (int round = 1; round <= 3; round++) {
+            handleMulti(normalReply, Map.of(SELF, ERROR_BLOCK));
+        }
+
+        assertEquals(1, incidentStore.activeCount(), "error 块不得把存量故障归档为已恢复");
+        verify(reporter, never()).logResolved(any());
     }
 
     // ==================== C. 空闲基线门控：QPS=0 的 warning 不建事件 ====================
@@ -322,7 +383,7 @@ class OpsSchedulerStatusNormalizeTest {
     private void handleMulti(String reply, Map<String, Object> targetsBlock) throws Exception {
         Map<String, Object> snapshot = Map.of("targets", targetsBlock);
         try {
-            handleMethod.invoke(scheduler, reply, snapshot, System.currentTimeMillis(), false);
+            handleMethod.invoke(scheduler, reply, snapshot, System.currentTimeMillis());
         } catch (java.lang.reflect.InvocationTargetException e) {
             throw new RuntimeException(e.getCause());
         }

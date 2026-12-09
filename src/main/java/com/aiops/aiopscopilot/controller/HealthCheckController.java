@@ -102,7 +102,7 @@ public class HealthCheckController {
             }
         } catch (Exception e) {
             info.put("status", "DOWN");
-            info.put("error", e.getMessage());
+            info.put("error", errorSummary(e));
         }
         return info;
     }
@@ -143,9 +143,29 @@ public class HealthCheckController {
             info.put("status", "UP");
         } catch (Exception e) {
             info.put("status", "DOWN");
-            info.put("error", e.getMessage());
+            info.put("error", errorSummary(e));
         }
         return info;
+    }
+
+    /**
+     * 对外错误摘要：只保留根因类型/简短描述，隐藏完整 URL 与主机名，避免 /api/health/check
+     * 在令牌泄露后顺带泄露内网拓扑。详细堆栈仍只在服务端日志。
+     */
+    private static String errorSummary(Exception e) {
+        Throwable root = e;
+        while (root.getCause() != null && root.getCause() != root) {
+            root = root.getCause();
+        }
+        String detail = root.getMessage();
+        if (detail == null || detail.isBlank()) {
+            detail = root.getClass().getSimpleName();
+        }
+        detail = detail.replaceAll("https?://\\S+", "[URL 已隐藏]")
+                .replaceAll("\\b[0-9A-Za-z._-]+:(\\d{2,5})\\b", "[主机已隐藏]:$1")
+                .replaceAll("\\s+", " ")
+                .strip();
+        return detail.length() <= 200 ? detail : detail.substring(0, 200) + "…";
     }
 
     private Map<String, Object> checkJvmMemory() {
