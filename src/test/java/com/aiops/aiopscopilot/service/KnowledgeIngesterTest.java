@@ -1,9 +1,11 @@
 package com.aiops.aiopscopilot.service;
 
 import java.io.IOException;
+import java.nio.file.Path;
 import java.util.List;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.mockito.ArgumentCaptor;
 import org.springframework.ai.document.Document;
 import org.springframework.ai.vectorstore.VectorStore;
@@ -23,10 +25,14 @@ import static org.mockito.Mockito.verify;
  *       覆盖标题提取状态机的全部分支（含引号拒绝——source 会拼进 Milvus 表达式字面量，
  *       含引号会破坏表达式，生产代码选择抛异常而非静默转义）；</li>
  *   <li>{@code ingest()} 用 Mockito mock VectorStore 跑一遍真实 classpath 知识文件，
- *       验证"防重双删 + 切片写入 + source 元数据"接线正确。切片器是本地 JTokkit，不依赖任何服务。</li>
+ *       验证"按文档防重删除 + 切片写入 + source/scope 元数据 + 知识域隔离"接线正确。
+ *       切片器是本地 JTokkit，不依赖任何服务。</li>
  * </ul>
  */
 class KnowledgeIngesterTest {
+
+    @TempDir
+    Path tempDir;
 
     // ==================== resolveSourceAndBody 纯函数分支 ====================
 
@@ -100,33 +106,87 @@ class KnowledgeIngesterTest {
     // ==================== ingest() 接线（mock VectorStore + 真实 classpath 文件） ====================
 
     /**
-     * 真实 knowledge.txt 首行是「知识库：CloudWeaver 内部行政规定」：
-     * 写入前必须先按新 source 删除一次、再补删旧文件名 source（历史数据迁移场景），
-     * 写入的每个切片都携带标题 source 元数据。
+     * 真实知识文件分为内部制度与客服指南两份：
+     * 写入前按各自 source 删除、再补删旧单文件名 source（历史数据迁移场景），
+     * 每个切片都携带标题 source 与知识域 scope 元数据。
      */
     @Test
     @SuppressWarnings("unchecked")
-    void ingestDeletesBothSourcesAndWritesTitleTaggedChunks() throws IOException {
+    void ingestDeletesSourcesAndWritesScopedTitleTaggedChunks() throws IOException {
         VectorStore vectorStore = mock(VectorStore.class);
-        KnowledgeIngester ingester = new KnowledgeIngester(vectorStore);
+        KnowledgeIngester ingester = new KnowledgeIngester(vectorStore, new KnowledgeDocumentStore(tempDir));
 
         int chunks = ingester.ingest();
 
         verify(vectorStore, times(1)).delete("source == 'CloudWeaver 内部行政规定'");
+        verify(vectorStore, times(1)).delete("source == 'CloudWeaver 运维助手使用指南'");
         verify(vectorStore, times(1)).delete("source == 'knowledge.txt'");
+        // 标题改名后旧 source 已不可能枚举，必须按 scope 全量清掉，否则孤儿片段会重复召回
+        verify(vectorStore, times(1)).delete("scope == '" + KnowledgeScopes.INTERNAL + "'");
+        verify(vectorStore, times(1)).delete("scope == '" + KnowledgeScopes.CUSTOMER_SERVICE + "'");
 
         ArgumentCaptor<List<Document>> captor = ArgumentCaptor.forClass(List.class);
         verify(vectorStore, times(1)).add(captor.capture());
         List<Document> added = captor.getValue();
         assertEquals(chunks, added.size(), "返回值应等于实际写入切片数");
         assertFalse(added.isEmpty(), "语料至少应切出 1 个片段");
-        assertTrue(added.stream().allMatch(d ->
-                "CloudWeaver 内部行政规定".equals(d.getMetadata().get("source"))),
-                "每个切片必须继承标题 source，RAG 引用才会一致");
+
+        List<Document> internal = added.stream()
+                .filter(d -> KnowledgeScopes.INTERNAL.equals(d.getMetadata().get("scope")))
+                .toList();
+        List<Document> customerService = added.stream()
+                .filter(d -> KnowledgeScopes.CUSTOMER_SERVICE.equals(d.getMetadata().get("scope")))
+                .toList();
+        assertFalse(internal.isEmpty(), "内部制度域必须有片段");
+        assertFalse(customerService.isEmpty(), "客服域必须有片段");
+        assertEquals(chunks, internal.size() + customerService.size(), "切片只能属于已登记的域");
+
+        assertTrue(internal.stream().allMatch(d ->
+                "CloudWeaver 内部行政规定".equals(d.getMetadata().get("source"))));
+        assertTrue(customerService.stream().allMatch(d ->
+                "CloudWeaver 运维助手使用指南".equals(d.getMetadata().get("source"))));
+
+        // 数据隔离硬约束：客服域的切片不得包含任何员工制度或内部机密内容
+        assertTrue(customerService.stream().noneMatch(d -> textOf(d).contains("年假")
+                        || textOf(d).contains("报销")
+                        || textOf(d).contains("天枢")
+                        || textOf(d).contains("010-88889999")),
+                "客服域不得混入员工制度/内部机密");
+
         // Spring AI 2.0 的 Document.getText() 标注 @Nullable；无正文自然不含标题行
-        assertTrue(added.stream().noneMatch(d -> {
-            String text = d.getText();
-            return text != null && text.contains("知识库：CloudWeaver");
-        }), "标题行不应进入任何切片正文");
+        assertTrue(added.stream().noneMatch(d -> textOf(d).contains("知识库：CloudWeaver")),
+                "标题行不应进入任何切片正文");
+    }
+
+    /** 用户自己添加的资料也必须进入同一次切片和向量写入，并带上选择的分类 */
+    @Test
+    @SuppressWarnings("unchecked")
+    void ingestIncludesUserDocumentsWithChosenScope() throws IOException {
+        VectorStore vectorStore = mock(VectorStore.class);
+        KnowledgeDocumentStore store = new KnowledgeDocumentStore(tempDir.resolve("custom"));
+        store.create("自建变更手册", "数据库变更前需要先备份，并通知值班人员确认窗口时间。", KnowledgeScopes.INTERNAL);
+        store.create("新品客服话术", "您好，这款产品支持七天无理由退货，需要保留完整包装。", KnowledgeScopes.CUSTOMER_SERVICE);
+
+        int chunks = new KnowledgeIngester(vectorStore, store).ingest();
+
+        ArgumentCaptor<List<Document>> captor = ArgumentCaptor.forClass(List.class);
+        verify(vectorStore, times(1)).add(captor.capture());
+        List<Document> added = captor.getValue();
+        assertEquals(chunks, added.size());
+
+        verify(vectorStore, times(1)).delete("source == '自建变更手册'");
+        verify(vectorStore, times(1)).delete("source == '新品客服话术'");
+
+        assertTrue(added.stream().anyMatch(d -> textOf(d).contains("数据库变更前需要先备份")
+                && "自建变更手册".equals(d.getMetadata().get("source"))
+                && KnowledgeScopes.INTERNAL.equals(d.getMetadata().get("scope"))));
+        assertTrue(added.stream().anyMatch(d -> textOf(d).contains("七天无理由退货")
+                && "新品客服话术".equals(d.getMetadata().get("source"))
+                && KnowledgeScopes.CUSTOMER_SERVICE.equals(d.getMetadata().get("scope"))));
+    }
+
+    private static String textOf(Document document) {
+        String text = document.getText();
+        return text == null ? "" : text;
     }
 }
