@@ -1,5 +1,5 @@
 # 多阶段构建：构建阶段用 JDK 21，运行阶段只需 JRE 21，镜像体积减半。
-# 固定版本而非 latest，避免重建时被静默升级。
+# 固定大版本（21）而非 latest；21.0.x 补丁版本随 Temurin 发布滚动（需完全钉死请改用 digest）。
 
 # ===== 阶段 1：构建 JAR =====
 FROM eclipse-temurin:21-jdk AS builder
@@ -27,13 +27,15 @@ WORKDIR /app
 # 从构建阶段复制 JAR
 COPY --from=builder /build/build/libs/*.jar app.jar
 
-# 审计日志持久化挂载点（对应 logback-spring.xml 的 logs/aiops-audit.log）。
-# 非 root 运行是容器逃逸的纵深防御：日志目录必须先 chown，否则 USER app 后无写权限
-RUN mkdir -p /app/logs \
+# 审计日志与运行时数据（logs/aiops-audit.log、data/aiops-state 状态快照、data/assistant-avatars 助手头像等）的持久化挂载点。
+# 非 root 运行是容器逃逸的纵深防御：这两个目录必须先 chown，否则 USER app 后无写权限；
+# 头像目录初始化失败时上传接口会报错，问题会表现为“重启丢头像/上传不可用”。
+RUN mkdir -p /app/logs /app/data \
     && useradd -r -u 1001 app \
-    && chown -R app:app /app/logs
+    && chown -R app:app /app/logs /app/data
 USER app
 VOLUME /app/logs
+VOLUME /app/data
 
 # 暴露应用端口
 EXPOSE 8080
@@ -51,9 +53,10 @@ ENTRYPOINT ["java", \
   "-XX:+HeapDumpOnOutOfMemoryError", "-XX:HeapDumpPath=/app/logs", \
   "-jar", "/app/app.jar"]
 
-# 部署约束：单实例设计——事件状态机（IncidentStore）与深度诊断任务队列（DiagnosisService）
-# 都在进程内存，审计日志在本地卷。横向扩多副本会导致重复告警、诊断任务不共享、审计分散；
-# 需要多实例时必须先引入共享状态存储（Redis 等）并改造这两处，再考虑扩容。
+# 部署约束：单实例设计——事件状态机（IncidentStore）、深度诊断任务队列（DiagnosisService）
+# 与反馈记录落本地 JSON 快照（data/aiops-state，重启可恢复，但不跨实例共享）；会话与消息在进程内存，
+# 审计日志在本地卷。横向扩多副本会导致重复告警、诊断队列与会话不同步、审计分散；
+# 需要多实例时必须先引入共享状态存储并改造这些部分，再考虑扩容。
 
 # 环境变量声明（方便 docker run -e 注入）：
 #   SPRING_PROFILES_ACTIVE=prod         生产 profile（关闭 DebugController 等故障注入夹具；

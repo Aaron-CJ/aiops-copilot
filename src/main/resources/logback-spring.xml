@@ -9,6 +9,12 @@
     <appender name="CONSOLE" class="ch.qos.logback.core.ConsoleAppender">
         <encoder>
             <pattern>%d{yyyy-MM-dd HH:mm:ss.SSS} %-5level %logger{36} - %msg%n</pattern>
+            <!-- 编码走 Spring Boot 原生属性 logging.charset.console（默认 UTF-8）。
+                 中文 Windows 的 cmd/PowerShell 5 默认代码页 936(GBK)，会把这串 UTF-8 字节
+                 按 GBK 解释成乱码；此时可用环境变量 LOGGING_CHARSET_CONSOLE=GBK 或
+                 启动参数 -Dlogging.charset.console=GBK 让控制台跟随终端编码。
+                 审计文件 appender 固定 UTF-8，不受此开关影响（文件与 Docker/CI 需统一 UTF-8） -->
+            <charset>${CONSOLE_LOG_CHARSET:-UTF-8}</charset>
         </encoder>
     </appender>
 
@@ -23,7 +29,10 @@
             <totalSizeCap>5GB</totalSizeCap>
         </rollingPolicy>
         <encoder>
-            <pattern>%d{yyyy-MM-dd HH:mm:ss.SSS}|%-5level|%logger|%msg%n</pattern>
+            <!-- 格式与 AuditLogger javadoc 的约定一致（时间|级别|消息）；审计 logger 全仓唯一，
+                 %logger 恒为同一常量字符串，落列纯冗余 -->
+            <pattern>%d{yyyy-MM-dd HH:mm:ss.SSS}|%-5level|%msg%n</pattern>
+            <charset>UTF-8</charset>
         </encoder>
     </appender>
 

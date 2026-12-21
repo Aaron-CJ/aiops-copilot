@@ -1,6 +1,6 @@
 plugins {
 	id 'java'
-	id 'org.springframework.boot' version '4.1.0'
+	id 'org.springframework.boot' version '4.1.3'
 	id 'io.spring.dependency-management' version '1.1.7'
 }
 
@@ -26,6 +26,32 @@ repositories {
 	mavenCentral()
 }
 
+// 按官方安全公告统一抬升存在漏洞的传递依赖：
+// - io.netty 4.2.22.Final：修复 4.2.21 的请求走私、HTTP/2/3、handler、buffer 等一组 CVE；
+//   必须整组统一版本，避免 codec 与 codec-base 版本错配导致 NoSuchMethodError。
+// - org.springframework 7.0.12：修复 spring-webflux、spring-context-support 等 7.0.11 漏洞。
+// - com.fasterxml.jackson 2.21.10：修复 jackson-core/databind/annotations 2.21.8 漏洞。
+// - guava 33.8.0-jre、commons-codec 1.23.0：分别修复反序列化/哈希泛洪与 Blake3 文档缺陷。
+configurations.configureEach {
+	resolutionStrategy.eachDependency { details ->
+		def group = details.requested.group
+		if (group == 'io.netty') {
+			details.useVersion '4.2.22.Final'
+		} else if (group == 'org.springframework') {
+			details.useVersion '7.0.12'
+		} else if (group == 'com.fasterxml.jackson' && details.requested.name == 'jackson-bom') {
+			details.useVersion '2.21.10'
+		} else if (group == 'com.fasterxml.jackson.core'
+				&& (details.requested.name == 'jackson-core' || details.requested.name == 'jackson-databind')) {
+			details.useVersion '2.21.10'
+		} else if (group == 'com.google.guava' && details.requested.name == 'guava') {
+			details.useVersion '33.8.0-jre'
+		} else if (group == 'commons-codec') {
+			details.useVersion '1.23.0'
+		}
+	}
+}
+
 dependencies {
 	implementation 'org.springframework.boot:spring-boot-starter-webmvc'
 
@@ -36,22 +62,34 @@ dependencies {
 	// 供 /actuator/prometheus 输出。版本由 Spring Boot BOM 统一管理
 	implementation 'io.micrometer:micrometer-registry-prometheus'
 
-	implementation platform("org.springframework.ai:spring-ai-bom:2.0.2")
+	implementation platform("org.springframework.ai:spring-ai-bom:2.0.3")
 
 	// Spring AI 2.0 Ollama Starter
 	implementation 'org.springframework.ai:spring-ai-starter-model-ollama'
 
+	// Spring AI 2.0 OpenAI 兼容客户端（智谱 BigModel /api/paas/v4 为 OpenAI 协议）。
+	// 用客户端模块而非 starter：无自动装配 Bean，避免与 spring.ai.model.chat=ollama 的选择逻辑打架，
+	// 由 AiConfig 按"配了 api-key 才创建"手工装配，本地 Ollama 通道保持原样。
+	implementation 'org.springframework.ai:spring-ai-openai'
+
 	// Spring AI 2.0 Milvus Vector Store Starter
 	implementation 'org.springframework.ai:spring-ai-starter-vector-store-milvus'
+
+	// 知识库资料上传：解析 PDF 文本层与 Word（.docx / .doc）
+	implementation 'org.apache.pdfbox:pdfbox:3.0.5'
+	implementation 'org.apache.poi:poi-ooxml:5.4.1'
+	implementation 'org.apache.poi:poi-scratchpad:5.4.1'
 
 	testImplementation 'org.springframework.boot:spring-boot-starter-webmvc-test'
 	testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
 }
 
-// 编译期统一 UTF-8 编码（Windows 默认 GBK 会导致中文源码/资源乱码），并暴露弃用 API 警告
+// 编译期统一 UTF-8 编码（Windows 默认 GBK 会导致中文源码/资源乱码），并暴露弃用 API 警告。
+// -parameters 保留方法参数名：Spring MVC 的 @RequestParam/@PathVariable 可不写 name 直接反射取参。
+// 注意：IDE 直接用自带编译器 Run 时不读这里，所以控制器注解仍统一显式写 name（不依赖编译参数）。
 tasks.withType(JavaCompile).configureEach {
 	options.encoding = 'UTF-8'
-	options.compilerArgs += ['-Xlint:deprecation']
+	options.compilerArgs += ['-parameters', '-Xlint:deprecation']
 }
 
 // JVM 崩溃日志统一指到 logs/（.gitignore 已忽略该目录内容）。

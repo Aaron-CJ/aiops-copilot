@@ -2,20 +2,6 @@ HELP.md
 .gradle
 build/
 !gradle/wrapper/gradle-wrapper.jar
-!**/src/main/**/build/
-!**/src/test/**/build/
-
-### STS ###
-.apt_generated
-.classpath
-.factorypath
-.project
-.settings
-.springBeans
-.sts4-cache
-bin/
-!**/src/main/**/bin/
-!**/src/test/**/bin/
 
 ### IntelliJ IDEA ###
 .idea
@@ -23,24 +9,9 @@ bin/
 *.iml
 *.ipr
 out/
-!**/src/main/**/out/
-!**/src/test/**/out/
-
-### NetBeans ###
-/nbproject/private/
-/nbbuild/
-/dist/
-/nbdist/
-/.nb-gradle/
 
 ### VS Code ###
 .vscode/
-
-### Trae IDE 工作目录（本地会话/缓存，不入库；正式文档放 docs/） ###
-.trae/
-
-### Continue 插件本地缓存（agents/会话历史，不入库） ###
-.continue/
 
 ### 审计日志与运行时日志（logback-spring.xml 写 logs/，不入库） ###
 # logs/ 目录本身要随仓库存在（JVM 的 -XX:ErrorFile 不会自建目录，缺失时崩溃日志退回项目根），
@@ -61,14 +32,17 @@ hs_err_pid*
 replay_pid*
 *.hprof
 
-### ZCode 会话产物（不属于项目） ###
-.zcode/
-
-### IDE/调试工具产生的截图缓存（不属于项目产物，不随仓库分发） ###
-.screenshots/
-
-### Node.js（万一以后加前端；package-lock.json / yarn.lock 必须提交，否则依赖版本无法复现） ###
+### Node.js（若后续引入前端依赖；lockfile 应提交） ###
 node_modules/
+
+### 运行时数据（data/assistant-avatars、data/backups、状态快照等运行期数据，不入库） ###
+/data/
+
+### 本机敏感配置（智谱 Key、令牌等，绝不入库；模板 .example 入库） ###
+/config/application-local.yml
+*.local.yml
+.env
+.env.local
 
 ### 系统临时文件 ###
 .DS_Store

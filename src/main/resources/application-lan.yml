@@ -1,0 +1,13 @@
+# 手机 / 局域网实测 profile：由 scripts/run_mobile.py 自动启用。
+# 默认 application.yml 仍只监听 127.0.0.1、无 token；本 profile 只在显式 --spring.profiles.active=lan 时生效。
+server:
+  address: 0.0.0.0
+
+aiops:
+  security:
+    # 缺 token 时由 NetworkExposureGuard 拒绝启动（非回环监听 + 空 token = fail-fast）。
+    # 注意：不要用 ${AIOPS_API_TOKEN:?...} 占位符做强制校验——Spring Boot 4.1.3 的 YAML
+    # 占位符解析不支持 :? 语法（实测未设环境变量时应用照常启动，token 被解析成字面量
+    # "?手机实测必须设置 AIOPS_API_TOKEN"，安全门完全失效）。这里的空默认值占位符让
+    # token 属性在缺失时真正为空，NetworkExposureGuard 才能读到空值并拦截。
+    token: ${AIOPS_API_TOKEN:}

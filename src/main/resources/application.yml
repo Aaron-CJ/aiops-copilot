@@ -1,5 +1,8 @@
 server:
   port: 8080
+  # 默认只监听回环：本机零配置可用，局域网/生产必须显式设 SERVER_ADDRESS=0.0.0.0
+  # 并同时设置 AIOPS_API_TOKEN（非回环 + 空 token 会启动失败，见 NetworkExposureGuard）
+  address: ${SERVER_ADDRESS:127.0.0.1}
 
 # AIOps Agent 自定义配置
 aiops:
@@ -8,6 +11,8 @@ aiops:
     # 或 X-API-Key 头；SSE 接口可用 ?token= 传参）；留空则不鉴权（本地开发默认，
     # 启动时打 WARN 提示）。生产通过环境变量注入：AIOPS_API_TOKEN=你的强随机令牌
     token: ${AIOPS_API_TOKEN:}
+    # 受信任局域网临时调试：设 true 才允许“非回环 + 无 token”，默认拒绝启动
+    allow-lan-without-token: ${AIOPS_ALLOW_LAN_WITHOUT_TOKEN:false}
   debug:
     # 故障注入调试接口（/api/debug/**）总开关，默认关。dev profile + 本开关同时满足才装配——
     # 默认 profile 是 dev（SPRING_PROFILES_ACTIVE 缺省 dev），单靠 profile 防不住
@@ -19,7 +24,7 @@ aiops:
     # Agent 把这里当"时序数据的眼睛"——不通过 Grafana 看图，直接读 API
     # Docker 部署时改为宿主机/独立机：PROMETHEUS_BASE_URL=http://host.docker.internal:9090
     base-url: ${PROMETHEUS_BASE_URL:http://localhost:9090}
-    # 被动模式（/api/agent/ops 模型自主查询）的短 TTL 缓存：对齐 Prometheus 15s 抓取间隔，
+    # 被动模式（/api/chat 的 OPS 模式，模型自主查询）的短 TTL 缓存：对齐 Prometheus 15s 抓取间隔，
     # TTL 内同一 PromQL 不重复打 Prometheus（模型单轮常并发 5-6 次查询）；设 0s 可关闭
     query-cache-ttl: ${AIOPS_PROM_QUERY_CACHE_TTL:15s}
   ollama:
@@ -28,9 +33,26 @@ aiops:
     #（此前读超时无限，future.cancel 断不了底层 HTTP，每轮超时泄漏 1 个挂死线程）
     rest-read-timeout: ${AIOPS_OLLAMA_REST_READ_TIMEOUT:16m}
   models:
-    # 快速通道模型：定时巡检 + 交互 Agent（关闭思考链，追求低延迟）
-    # 深度推理/RAG 模型直接复用下方 spring.ai.ollama.chat.model（deepseek-r1:8b）
+    # 快速通道本地模型：未配置远程 Key 时的兜底；配置远程后仅作为最后回退
     fast: qwen3:8b
+    # 是否允许回退到本地 Ollama。生产高可用环境可设 false：
+    # 远程模型不可用时直接报错，而不是把请求打到不在生产拓扑里的本机模型。
+    local-fallback-enabled: ${AIOPS_MODELS_LOCAL_FALLBACK_ENABLED:true}
+    # 远程模型（智谱 BigModel，OpenAI 兼容协议）：配了 api-key 才启用，
+    # 快速通道与深度通道都远程优先，按 “主模型 → 降级模型 → 本地 Ollama（若开启）” 的顺序降级：
+    # 免费池返回 1305/429 时先在平台内换一个免费模型，比直接落本地（RAG 从秒级变几分钟）划算。
+    # api-key 刻意不写在这里——它只出现在 config/application-local.yml（不入库）：
+    #   aiops.models.zhipu.api-key: "你的 Key"
+    zhipu:
+      base-url: https://open.bigmodel.cn/api/paas/v4
+      # glm-4.7-flash 免费，支持思考开关（extraBody.thinking）与 Function Calling
+      model: glm-4.7-flash
+      # 主模型被限流时的平台内降级档：同为永久免费、128K、工具调用正常（不带思考开关）；留空则禁用
+      fallback-model: glm-4-flash-250414
+      # 单次请求超时：深度诊断业务侧硬超时 15min，远程远快于此；超时即回落本地
+      timeout: 5m
+      # 客户端级重试保持 0：重试会绕开自研的超时/降级/回落三层防线
+      max-retries: 0
   targets:
     # 多目标监控：巡检对列表内每个目标并行采集并逐一判定，
     # 自己（application = spring.application.name）永远自动在列、不可删除。
@@ -44,28 +66,88 @@ aiops:
     #     # JVM/Spring 目标可整体省略 metrics（用默认档）；其它语言在这里配"语义 → PromQL"映射，
     #     # 留空的语义记 -1 哨兵被 AI 忽略；qpsLast1m 配了单查询即跳过内置的 Java 侧减法
     #     metrics:
-    #       qpsLast1m: 'sum(rate(http_requests_total{app="pay"}[1m]))'
+    #       qpsLast1m: 'sum(rate(http_server_requests_seconds_count{application="pay"}[1m]))'
+  observability:
+    # 可选外部观测源（留空=禁用，不发网络请求）：只读接入，不承载告警推送
+    alertmanager-url: ${AIOPS_OBSERVABILITY_ALERTMANAGER_URL:}
+    loki-url: ${AIOPS_OBSERVABILITY_LOKI_URL:}
+    tempo-url: ${AIOPS_OBSERVABILITY_TEMPO_URL:}
+    changes-url: ${AIOPS_OBSERVABILITY_CHANGES_URL:}
+    cache-seconds: ${AIOPS_OBSERVABILITY_CACHE_SECONDS:15}
   inspection:
     # 巡检 LLM 调用硬超时（秒）。默认 90：
     # - 稳定 system prompt 让 Ollama prompt cache 命中，热态实测 13-27s；
     # - 模型被卸载后冷启动要加载约 6s，并全量 prompt eval 约 33-51s，45s 会误报 llm_timeout；
     # - 90s 覆盖单目标冷启动，同时保留硬上限；多目标/负载更高时可按目标数上调。
     llm-timeout-seconds: ${AIOPS_INSPECTION_LLM_TIMEOUT_SECONDS:90}
+    # 交互让路窗口（秒）：最后一次对话/RAG/运维问答活动后，巡检在这段时间内走硬阈值兜底，
+    # 避免与交互请求争抢单实例 Ollama；配 0 则只在"有请求在途"时让路（与 InteractiveTraffic 默认值一致）
+    interactive-yield-seconds: ${AIOPS_INSPECTION_INTERACTIVE_YIELD_SECONDS:120}
+    # 巡检通道默认远程优先：glm-4.7-flash → glm-4-flash-250414 → 本地 qwen3:8b（本地兜底关闭则直接阈值兜底）
+    # 设 false 可显式强制本地 qwen3:8b（纯离线/省远程额度）
+    use-remote: ${AIOPS_INSPECTION_USE_REMOTE:true}
+  chat:
+    # AIOps Copilot（/api/chat）单次生成硬超时：快通道（默认远程 glm 优先，本地兜底 qwen3）180s 足够覆盖冷启动；
+    # 深度通道（默认远程 glm 思考链优先，本地兜底 r1）本地长思考实测可达 6 分钟以上，600s 与诊断链路口径一致
+    fast-timeout-seconds: ${AIOPS_CHAT_FAST_TIMEOUT_SECONDS:180}
+    deep-timeout-seconds: ${AIOPS_CHAT_DEEP_TIMEOUT_SECONDS:600}
+    # 四种工作模式的助手头像目录，裁到 256px 并保存为无损 PNG
+    avatar-dir: ${AIOPS_AVATAR_DIR:data/assistant-avatars}
+  backup:
+    # 头像资源备份：默认每天 03:17；只备份助手头像目录，保留最近 7 份（AIOps 事件/诊断任务另存 state-dir）
+    enabled: ${AIOPS_BACKUP_ENABLED:true}
+    dir: ${AIOPS_BACKUP_DIR:data/backups}
+    retain: ${AIOPS_BACKUP_RETAIN:7}
+    cron: ${AIOPS_BACKUP_CRON:0 17 3 * * *}
+  state-dir: ${AIOPS_STATE_DIR:data/aiops-state}
+  knowledge:
+    # 用户自建知识资料（documents.json）落盘目录；知识资料与内置知识库统一由 /api/ai/ingest 切片入 Milvus
+    dir: ${AIOPS_KNOWLEDGE_DIR:data/knowledge-docs}
   diagnosis:
     # 深度诊断任务队列（DiagnosisService，白皮书 4.2），均可用环境变量覆盖
-    queue-capacity: ${AIOPS_DIAGNOSIS_QUEUE_CAPACITY:20}          # 有界队列容量，满则拒绝并记审计；其中 1/4（至少 1 槽）为自动升级预留，手动提交在空闲槽位不足时先被限流
+    queue-capacity: ${AIOPS_DIAGNOSIS_QUEUE_CAPACITY:20}          # 有界队列容量，满则拒绝并记审计；其中 1/4（至少 1 槽，且不超过 capacity-1）为自动升级预留，手动提交在空闲槽位不足时先被限流
     dedup-window-minutes: ${AIOPS_DIAGNOSIS_DEDUP_WINDOW_MINUTES:10}   # 同一指纹自动升级的最小间隔
-    worker-timeout-minutes: ${AIOPS_DIAGNOSIS_WORKER_TIMEOUT_MINUTES:15} # r1 单次推理硬超时（长思考链纯 CPU 推理可超 15 分钟，超时按设计收敛为 FAILED）
+    worker-timeout-minutes: ${AIOPS_DIAGNOSIS_WORKER_TIMEOUT_MINUTES:15} # 深度模型单次推理硬超时（本地 r1 长思考链纯 CPU 推理可超 15 分钟，超时按设计收敛为 FAILED）
     max-finished-tasks: ${AIOPS_DIAGNOSIS_MAX_FINISHED_TASKS:100} # 终态任务内存保留条数
     # 硬超时放弃任务后的"僵尸宽限"（分钟）：cancel 断不掉底层 HTTP，被放弃的 r1 调用仍占着
     # Ollama 串行推理通道（上界 ≈ 读超时 16m × 框架尝试次数 − 任务硬超时 15m ≈ 17 分钟）。
     # 宽限期内巡检继续让路走阈值兜底，避免 qwen3 与僵尸争抢互相拖到超时；默认 20 覆盖最坏情形。
     # 若上调 OLLAMA_REST_READ_TIMEOUT 或框架重试次数，需按"读超时×尝试次数−worker超时+余量"同步放大
     zombie-grace-minutes: ${AIOPS_DIAGNOSIS_ZOMBIE_GRACE_MINUTES:20}
+    # 同一指纹自动升级深度诊断的每小时上限（默认 1 次/小时，0 表示不限）；防抖窗口只挡 10 分钟，
+    # 此硬闸门避免持续故障反复唤醒 r1 长时间占用 Ollama
+    max-auto-per-fingerprint-per-hour: ${AIOPS_DIAGNOSIS_MAX_AUTO_PER_FINGERPRINT_PER_HOUR:1}
+    # 自动升级是否禁止回落本地（默认 false）：false 时自动诊断沿用完整降级链
+    # 智谱 glm-4.7-flash → glm-4-flash-250414 → 本地 deepseek-r1:8b；
+    # 设为 true 时纯本地环境直接抑制并审计 reason=remote_model_required，远程全失败也不回落本地
+    auto-requires-remote: ${AIOPS_DIAGNOSIS_AUTO_REQUIRES_REMOTE:false}
 
 spring:
+  # 静态资源缓存策略：手机经局域网 http 访问（非 secure context，注册不了 Service Worker），
+  # 依赖 HTTP 缓存；此前未显式设置 Cache-Control，浏览器按"启发式新鲜度"缓存
+  # index.html / app.css，发版后手机普通打开会一直吃旧壳旧样式（桌面 localhost 有 SW 兜底才没暴露）。
+  # no-cache = 每次使用前必须向服务端 revalidate（配合 Last-Modified 命中即 304，局域网开销可忽略）。
+  # 页面同时用 ?v= 查询串与 sw.js 的 CACHE_VERSION 双重失效保险。
+  web:
+    resources:
+      cache:
+        cachecontrol:
+          no-cache: true
+  # 图片（助手头像）单张上限 13MB；知识资料在解析器中限制为 10MB；multipart 只留少量 boundary 余量
+  servlet:
+    multipart:
+      max-file-size: 13MB
+      max-request-size: 16MB
   application:
     name: aiops-copilot
+  # 本地密钥注入：./config/application-local.yml 存放本机敏感配置（智谱 Key 等），
+  # 已被 .gitignore 排除，永不入库；模板见 config/application-local.yml.example。
+  # 用 optional: 而非强制——文件缺失时应用照常启动，走本地 Ollama 兜底，
+  # 新克隆仓库者不建该文件也能跑通本地全链路。
+  # 路径按进程工作目录解析：IDEA 运行配置的工作目录须为项目根；
+  # scripts/run_mobile.py 已固定 cwd=项目根，手机端启动同样能读到。
+  config:
+    import: optional:file:./config/application-local.yml
   # 未显式指定时默认 dev 环境（DebugController 等故障注入夹具仅 dev 装配）；
   # 生产通过环境变量切换：SPRING_PROFILES_ACTIVE=prod
   profiles:
@@ -150,3 +232,10 @@ management:
     tags:
       # 给所有指标打上应用名标签，可在 Prometheus 中按 application 维度聚合查询
       application: ${spring.application.name}
+
+# 非 HTTP 请求打到 HTTP 端口（常见于 HTTPS 握手、端口扫描、微信内置浏览器探活）
+# 会让 Tomcat 记一次 Invalid character found in method name。它不是应用异常；
+# 默认首次 INFO、后续 DEBUG，压到 WARN 避免日志噪音。
+logging:
+  level:
+    org.apache.coyote.http11.Http11Processor: WARN

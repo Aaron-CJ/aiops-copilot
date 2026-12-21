@@ -11,7 +11,8 @@
     python scripts/milvus_drop_collection.py --yes      # 确认后真正执行删除
 执行后重启 Spring Boot 应用，会自动以新维度重建 collection，再调 POST /api/ai/ingest 灌库。
 
-注意：--yes 会物理删除知识数据（数据可由 knowledge.txt 重新 ingest 恢复）。
+注意：--yes 会物理删除知识数据（数据可由 src/main/resources/knowledge/internal.txt
+与 src/main/resources/knowledge/customer-service.txt 重新 ingest 恢复）。
 """
 import argparse
 

@@ -1,3 +1,10 @@
+# 所有文本统一 LF 入库：避免 Windows core.autocrlf=true 时每次 git status 刷
+# "LF will be replaced by CRLF" 警告，也避免跨平台提交把整文件改行尾。
+* text=auto eol=lf
 /gradlew text eol=lf
 *.bat text eol=crlf
 *.jar binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary

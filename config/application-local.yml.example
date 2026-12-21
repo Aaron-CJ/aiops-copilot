@@ -1,0 +1,8 @@
+# 复制为 config/application-local.yml 后填入真实值（后者已被 .gitignore 排除，不会入库）。
+aiops:
+  models:
+    # 生产高可用环境：配置远程 Key 后可关闭本地 Ollama 兜底，避免把请求打到不存在的本机模型。
+    # 关闭前必须确保远程 Key 已配置，否则应用启动会明确失败。
+    # local-fallback-enabled: false
+    zhipu:
+      api-key: "在这里粘贴你的智谱 BigModel Key"
