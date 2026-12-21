@@ -67,6 +67,8 @@ docker run -d --name aiops-prometheus -p 9090:9090 --network milvus `
   --add-host=host.docker.internal:host-gateway `
   -v "${PWD}/docker/prometheus.yml:/etc/prometheus/prometheus.yml" `
   prom/prometheus:v3.13.3
+#    也可执行幂等脚本确保容器存在、restart=unless-stopped 且健康就绪：
+python scripts/ensure_prometheus_restart.py
 
 # 2. 拉三个本地兜底模型（未配置智谱 Key 或远程不可用时使用）
 ollama pull qwen3:8b ; ollama pull deepseek-r1:8b ; ollama pull bge-m3
@@ -90,12 +92,22 @@ curl http://localhost:8080/api/health/check
 ## 测试
 
 ```powershell
-./gradlew test              # 374 个单元测试，零基础设施依赖（CI 自动执行：.github/workflows/ci.yml）
+./gradlew test              # 382 个单元测试，零基础设施依赖（CI 自动执行：.github/workflows/ci.yml）
 ./gradlew integrationTest   # 2 个集成测试：Spring 装配冒烟（需 Milvus 在线）+ 虚拟线程演示基准
 node --test src/test/frontend/*.test.mjs   # 30 个前端单测（Node 22 内置 test runner，无 npm 依赖）
 ```
 
 测试分层见 [build.gradle](build.gradle)：`test` 排除 `@Tag("integration")`，干净 CI 不会因缺 Milvus 而红。
+
+## 运维脚本
+
+| 脚本 | 用途 |
+|---|---|
+| [scripts/run_mobile.py](scripts/run_mobile.py) | 以 `pythonw` 后台启动应用（含手机/局域网访问所需配置），见下文“手机实测标准方式” |
+| [scripts/stop_mobile.py](scripts/stop_mobile.py) | 停止由 `run_mobile.py` 启动的应用进程 |
+| [scripts/ensure_prometheus_restart.py](scripts/ensure_prometheus_restart.py) | 幂等确保本地 Prometheus 容器存在、重启策略为 `unless-stopped` 且健康就绪 |
+| [scripts/milvus_health_check.py](scripts/milvus_health_check.py) | 检查 Milvus 各 collection 加载状态并对 `NotLoaded` 自动补加载（需 `pymilvus`） |
+| [scripts/milvus_drop_collection.py](scripts/milvus_drop_collection.py) | 切换 embedding 模型导致向量维度变化时删除 `aiops_knowledge` collection（默认仅演练，带 `--yes` 才物理删除，需 `pymilvus`） |
 
 ## 文档地图
 

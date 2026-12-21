@@ -1,7 +1,7 @@
 # 事件状态机、降级与深度诊断设计
 
 > 配套白皮书 §4.1（双模型路由 + 可靠性增强）、§4.2/4.3（异步深度诊断与升级路由）与 §5.1（事件生命周期管理）的详细设计文档。
-> 本文档的实现已通过 **374 个单元测试**（2026-12-21 `test` 全量全绿，40 个测试类；另有 2 个集成用例需本地 Milvus/Ollama 基础设施、以 `gradle integrationTest` 触发；明细见 §6.8）+ 30 个前端单元测试 + 端到端死锁/降级/深度诊断链路验证。
+> 本文档的实现已通过 **382 个单元测试**（2026-12-21 `test` 全量全绿，41 个测试类；另有 2 个集成用例需本地 Milvus/Ollama 基础设施、以 `gradle integrationTest` 触发；明细见 §6.8）+ 30 个前端单元测试 + 端到端死锁/降级/深度诊断链路验证。
 >
 > 阅读路线：**§1** 讲两条硬约束（告警不刷屏、LLM 挂了巡检不能停）与 AI 漏报兜底，**§2** 事件状态机与指纹去重，**§3** LLM 降级与阈值兜底，**§4** 单元与端到端验证，**§5** 审计日志，**§6** 异步深度诊断与升级路由全链路。
 
@@ -281,7 +281,7 @@ POST /api/diagnosis（人工）──────┘            │ PENDING
 | 队列容量 | 20 | r1 串行且单次数分钟，堆积无意义；满了拒绝 + 审计 `REJECTED\|reason=queue_full`，不阻塞巡检线程 |
 | worker 数 | 1（虚拟线程） | Ollama 本身串行推理，多 worker 只会排队争抢；99% 时间阻塞在 HTTP 等待，适合虚拟线程 |
 | 推理硬超时 | 15 分钟 | r1 独占 Ollama 实测最长 6.6 分钟；2026-09-17 端到端实测 worker 与每分钟巡检 qwen3 并发争抢 Ollama 串行推理时单任务 530 秒（8.8 分钟），15 分钟覆盖争抢场景且不误杀；超时任务标 FAILED |
-| 超时后僵尸宽限 | 20 分钟 | `cancel` 断不掉底层 HTTP：任务超时标 FAILED 后，被放弃的 r1 调用仍占着 Ollama 串行推理（上界 ≈ 读超时 16m × 框架尝试次数 − 任务硬超时 ≈ 17 分钟）。宽限期内 `hasInflightTask()` 继续 true、巡检继续让路，避免 qwen3 与僵尸争抢把"让路"要防的场景原样复现（2026-11-14 审查修复） |
+| 超时后僵尸宽限 | 20 分钟 | `cancel` 断不掉底层 HTTP：任务超时标 FAILED 后，被放弃的 r1 调用仍占着 Ollama 串行推理（上界 ≈ 读超时 16m × 框架尝试次数 − 任务硬超时 ≈ 17 分钟）。宽限期内 `hasInflightTask()` 继续 true、巡检继续让路，避免 qwen3 与僵尸争抢把"让路"要防的场景原样复现 |
 | 同指纹防抖窗口 | 10 分钟 | 有 PENDING/RUNNING 在途、或窗口内已升级过 → 拒绝（`reason=dedup_window_or_inflight`）；**手动触发不受防抖限制，但受自动升级预留槽位限流**（2026-11-13：空闲槽位不足容量的 1/4（至少 1）时手动先拒，`reason=manual_reserved_for_auto`——手动旁路无防抖也无预留时，一个脚本可瞬间填满队列，4.3 升级链路被 queue_full 静默饿死；容量为 1 时预留为 0（`reservedAutoSlots` 上限 capacity-1），手动通道仍可用） |
 | 同指纹每小时上限 | 1 次/小时 | 防抖只挡 10 分钟，持续故障仍可能每小时唤醒 6 次 r1；`reason=hourly_cap`，0 表示不限 |
 | 自动诊断是否禁止回落本地 | 否（可选开启） | 默认和手动诊断一样走完整降级链：`glm-4.7-flash → glm-4-flash-250414 → 本地 deepseek-r1:8b`，远程全部失败时回落本地；若显式设置 `auto-requires-remote=true`，纯本地环境抑制自动诊断（`reason=remote_model_required`），且远程全失败也不回落本地 |
@@ -342,7 +342,8 @@ POST /api/diagnosis（人工）──────┘            │ PENDING
 | [EscalationRuleTest](../src/test/java/com/aiops/aiopscopilot/service/EscalationRuleTest.java) | 18 |
 | [OpsSchedulerEscalationWiringTest](../src/test/java/com/aiops/aiopscopilot/service/OpsSchedulerEscalationWiringTest.java) | 18 |
 | [SnapshotCollectorTest](../src/test/java/com/aiops/aiopscopilot/service/SnapshotCollectorTest.java) | 8 |
-| [DiagnosisControllerTest](../src/test/java/com/aiops/aiopscopilot/controller/DiagnosisControllerTest.java) | 9 |
+| [DiagnosisControllerTest](../src/test/java/com/aiops/aiopscopilot/controller/DiagnosisControllerTest.java) | 13 |
+| [DiagnosisFeedbackServiceTest](../src/test/java/com/aiops/aiopscopilot/service/DiagnosisFeedbackServiceTest.java) | 4 |
 | [IncidentStoreTest](../src/test/java/com/aiops/aiopscopilot/service/IncidentStoreTest.java) | 18 |
 | [FaultInjectionEvaluationTest](../src/test/java/com/aiops/aiopscopilot/service/FaultInjectionEvaluationTest.java) | 5 |
 | [OpsDashboardServiceTest](../src/test/java/com/aiops/aiopscopilot/service/OpsDashboardServiceTest.java) | 6 |
@@ -378,7 +379,7 @@ POST /api/diagnosis（人工）──────┘            │ PENDING
 | [AvatarBackupServiceTest](../src/test/java/com/aiops/aiopscopilot/service/AvatarBackupServiceTest.java)（头像、知识资料与运行状态目录复制，缺失目录跳过与保留份数） | 3 |
 | [NetworkExposureGuardTest](../src/test/java/com/aiops/aiopscopilot/config/NetworkExposureGuardTest.java)（2026-12-05 新增，非回环无 token 拒绝启动） | 4 |
 | [RequestParamNamesTest](../src/test/java/com/aiops/aiopscopilot/controller/RequestParamNamesTest.java)（控制器请求参数名显式化） | 2 |
-| 单元测试合计（40 个测试类，2026-12-21 实测） | **374** |
+| 单元测试合计（41 个测试类，2026-12-21 实测） | **382** |
 | integration 集（`AiopsCopilotApplicationTests` + `VirtualThreadVsThreadPoolBenchmarkTest`） | 2 |
 
 **各测试类关键验证维度**：
@@ -390,7 +391,7 @@ POST /api/diagnosis（人工）──────┘            │ PENDING
   - **远程优先与本地兜底**：`auto-requires-remote=true` 且只有本地模型时抑制自动升级；远程全部失败时自动升级回落本地；纯本地环境下手动提交仍可用
   - **ZERO_QPS 例外与每小时上限**：`zeroQpsFingerprintIsNeverAutoDiagnosed`；同指纹每小时第 2 次自动升级被 `hourly_cap` 拒绝
   - 15 分钟硬超时按注入阈值快速 FAILED 且 error 标明硬超时；`cancel(true)` 中断挂死调用后 worker 继续消费
-  - **（2026-11-14 审查修复）**：从 process 的 catch(Exception) 之外逃逸的 Error（快照序列化 OOM）→ workerLoop Throwable 兜底收敛 FAILED（worker_error）并继续消费——模型调用路径的 Error 会被 Future 包装成 ExecutionException 走正常 FAILED，兜底只拦真正的逸出；终态后的簿记异常不覆盖成功报告且 worker 存活；硬超时后僵尸宽限期内 `hasInflightTask()` 继续 true、宽限期外恢复
+  - **Error 级兜底与簿记隔离**：从 process 的 catch(Exception) 之外逃逸的 Error（快照序列化 OOM）→ workerLoop Throwable 兜底收敛 FAILED（worker_error）并继续消费——模型调用路径的 Error 会被 Future 包装成 ExecutionException 走正常 FAILED，兜底只拦真正的逸出；终态后的簿记异常不覆盖成功报告且 worker 存活；硬超时后僵尸宽限期内 `hasInflightTask()` 继续 true、宽限期外恢复
   - 手动提交绕防抖；终态淘汰到上限且不误删在途任务；start/stop 生命周期
   - 成功流转 SUCCEEDED 时 prompt 含五段要素、不可信数据声明、人工审批声明
   - 模型异常流转 FAILED 后 worker 继续消费下一条；get 查询
@@ -415,7 +416,8 @@ POST /api/diagnosis（人工）──────┘            │ PENDING
   - 让路：降级路径的 critical+写建议与 parse_fail 均不升级（r1 调不动）
 
 - **SnapshotCollectorTest（8 个）**：self 兜底在列/不重复、self BLOCKED>0 挂死锁诊断、多目标采集顺序、业务目标不触发 ThreadMXBean（硬边界）、单目标失败隔离、未知语义键 fail-fast、Error 级采集失败降级为 error 块而非 null 目标块（2026-11-13）
-- **DiagnosisControllerTest（9 个）**：POST 成功 200 返回 PENDING 视图、空白 message 归一化 null、非空白 trim、队列满 503、最近任务列表保序与 limit/空列表（`GET /api/diagnosis?limit=`）、GET 存在返回终态视图、不存在 404、FAILED 视图带 error；诊断反馈接口由 `POST /{taskId}/feedback` 与 `GET /feedback/summary` 提供（当前无独立单测覆盖）
+- **DiagnosisControllerTest（13 个）**：POST 成功 200 返回 PENDING 视图、空白 message 归一化 null、非空白 trim、队列满 503、最近任务列表保序与 limit/空列表（`GET /api/diagnosis?limit=`）、GET 存在返回终态视图、不存在 404、FAILED 视图带 error；诊断反馈接口（`POST /{taskId}/feedback` 与 `GET /feedback/summary`）覆盖任务不存在 404、反馈服务缺失 503、note trim 与返回映射、汇总服务缺失时的空结果回退及委托。
+- **DiagnosisFeedbackServiceTest（4 个）**：非法反馈结论拒绝为 400 且不持久化、合法结论 trim note 后写持久化与指标、汇总覆盖五类结论计数且 recent 截断至 20 条、挂载持久化时加载已有反馈并在新增后写回。
 - **ApiTokenAuthFilterTest（16 个）**：MockHttpServletRequest 纯单测——无凭据/错 token→401 且不放行；401 响应显式带 `WWW-Authenticate: Bearer`（2026-12-08）；Bearer（scheme 大小写不敏感、值首尾空白容忍）、X-API-Key、`?token=`（仅 2 类 SSE 路径放行：固定端点 `/api/chat/assets/stream` + `/api/chat/conversations/{id}/stream` 前缀，普通端点拒绝）三种方式；空 Bearer 值→401；**context-path 部署按 servletPath 匹配 SSE 白名单（2026-11-13）**、未设 servletPath 时回退 requestURI、带前缀的非 SSE 路径照样 401
 - **KnowledgeIngesterTest（13 个）**：标题提取纯函数（标准标题提取并剥离正文、无标题兜底文件名、文首空行跳过、英文冒号与 trim、单/双引号标题拒绝、空内容兜底）；ingest 原子更新接线（mock VectorStore + 真实语料）：先 add 再按 `indexGeneration != 本代` 清理旧代次（InOrder 校验，不再按 source/scope 清空）、切片继承标题 source/scope/代次、标题不入正文、用户自建资料按所选 scope 一并摄入、add 失败只清本代半成品且不删旧代次（清理失败挂 suppressed）、历史无代次片段经原生客户端 `metadata["indexGeneration"] is null` 限定知识域查主键并删除、连续两次 ingest 代次不同；存储/提取器另有 KnowledgeDocumentStoreTest（3 个：增删查持久化、损坏文件不覆盖原文、非法标题/重复标题校验）与 KnowledgeTextExtractorTest（4 个：TXT/Markdown、PDF 文本层、DOCX、拒绝不支持扩展名与伪造 PDF）
 - **OpsSchedulerExtractJsonTest（12 个）**：反射测 `extractJson`——纯 JSON 透传、```json/```围栏剥离、只有开头围栏、**无换行围栏（```json{...}```，2026-11-13）/无语言标记/无换行+空白组合**、`</think>` 残留剥离、思考段+围栏组合、null→空串、散文原样返回（不做花括号扫描）、围栏后空白 trim
@@ -434,8 +436,8 @@ POST /api/diagnosis（人工）──────┘            │ PENDING
   - **KnowledgeRetrieverTest（7 个）**：原仅上下文硬上限一条；补全——无候选 → null + miss 指标（"未找到"契约）、候选文本全空白等同未命中（不拿空上下文调模型）、命中路径来源去重保序（空白候选不产生来源）与 chunks 指标口径（记实际入上下文片段数而非候选数）、ragUserPrompt 格式契约
   - **PrometheusToolSnapshotTest（13 个，2026-11-13 新增）**：用 JDK 内置 HttpServer 起假 Prometheus（不引新依赖、不需真实基础设施）——默认档 7 条语义键全部回填且 QPS = 总速率 − actuator 基线、每条查询带 application 标签过滤、URL 编码路径未退化（服务端解出的 PromQL 原文含双引号标签值）、显式留空语义记 -1 哨兵且不发查询（qpsLast1m 留空时只发 6 条默认语义、减法子查询一并跳过）、自定义 QPS 走单查询跳过减法、8 条查询并行（注入固定延迟后以墙钟断言钉死，改回串行会立刻红）、**跨实例聚合形态**——CPU/BLOCKED 外层 max、堆分代 max by (id)、actuator 基线 sum(rate(...))、**被动模式查询缓存**——TTL 内重复查询只发一次 HTTP、过期重发且不同 PromQL 互相独立、TTL 从查询完成后起算、容量上限淘汰旧条目而非整体清空
 - **其余单测**：OpsDashboardServiceTest（6 个：看板巡检初始 PENDING、指标历史与事件汇总、缺失目标状态 unknown、inspecting 生命周期、历史条数上限、事件排序只读）、DeepChatGatewayTest（11 个：流式首 token 前逐级降级、已输出后不切后端、call 远程→远程→本地、禁用本地兜底等）、MetricsObservabilityTest（6 个：error/空指标块与 -1 哨兵可观测性闸门）、OpsSchedulerInspectionPromptTest（3 个：系统契约/动态快照分离与 90s 代码/config 一致）、OpsSchedulerBlindPreflightTest（1 个）、AssetServiceTest（2 个）等，覆盖实时看板聚合、远程优先降级网关、指标可观测性、巡检提示词稳定性与资产事件。
-- **RequestParamNamesTest（2 个）**：反射检查 Diagnosis/Debug 控制器所有 `@RequestParam`/`@PathVariable` 显式声明 name，防止缺 `-parameters` 时 `?message= / ?mb= / ?seconds=` 静默绑定失败（旧 AgentController 已随角色扮演接口移除）。
+- **RequestParamNamesTest（2 个）**：反射检查 Diagnosis/Debug 控制器所有 `@RequestParam`/`@PathVariable` 显式声明 name，防止缺 `-parameters` 时 `?message= / ?mb= / ?seconds=` 静默绑定失败。
 - **integration 集（2 个，`gradle integrationTest` 触发）**：AiopsCopilotApplicationTests 1（Spring 装配冒烟，**需 Milvus 可达**：客户端 bean 创建即建 gRPC 连接）+ VirtualThreadVsThreadPoolBenchmarkTest 1（虚拟线程演示基准——墙钟断言在负载下偶发红，不进秒级单测集）
 
-> 合计 **374** 个单测（40 个测试类，2026-12-21 `test` 全量全绿）；另 2 个集成用例（`gradle integrationTest` 触发，需本地 Milvus/Ollama 基础设施）；前端 30 个单测（`node --test src/test/frontend/*.test.mjs`）。单测集全部不起容器（反射/动态代理伪 ChatClient/Mockito/真实 record 夹具四种手法），均不依赖外部服务；集成集含需 Milvus 的装配冒烟与不依赖基础设施的演示基准。单测集由 [.github/workflows/ci.yml](../.github/workflows/ci.yml) 在 push/PR 时自动执行；集成集按分层设计不进 CI，见 build.gradle 注释。
+> 合计 **382** 个单测（41 个测试类，2026-12-21 `test` 全量全绿）；另 2 个集成用例（`gradle integrationTest` 触发，需本地 Milvus/Ollama 基础设施）；前端 30 个单测（`node --test src/test/frontend/*.test.mjs`）。单测集全部不起容器（反射/动态代理伪 ChatClient/Mockito/真实 record 夹具四种手法），均不依赖外部服务；集成集含需 Milvus 的装配冒烟与不依赖基础设施的演示基准。单测集由 [.github/workflows/ci.yml](../.github/workflows/ci.yml) 在 push/PR 时自动执行；集成集按分层设计不进 CI，见 build.gradle 注释。
 

@@ -41,7 +41,7 @@
 
 ### 网关隔离与本地兜底 opsAgentClient Bean
 
-远程 OPS 通道由 `AiConfig` 基于 `zhipuChatModel` 构造带工具的 `opsChatGateway`（远程 glm 工具调用），远程不可用或 `aiops.models.local-fallback-enabled=false` 时不回落；可回落时使用专用本地 `opsAgentClient` Bean（挂 PrometheusTool + SystemHealthTools）。复用 `deepseekChatClient` 会把 Agent 的系统提示词与工具 schema 注入到所有对话调用里，污染通用对话与 RAG 等场景的 token 消耗，因此保持专用 Bean 隔离职责。
+远程 OPS 通道由 `AiConfig` 基于 `zhipuChatModel` 构造带工具的 `opsChatGateway`（远程 glm 工具调用）；本地兜底仅在 `aiops.models.local-fallback-enabled=true`（默认）时启用，关闭后远程不可用直接报错、不回落，启用时使用专用本地 `opsAgentClient` Bean（挂 PrometheusTool + SystemHealthTools）。复用 `deepseekChatClient` 会把 Agent 的系统提示词与工具 schema 注入到所有对话调用里，污染通用对话与 RAG 等场景的 token 消耗，因此保持专用 Bean 隔离职责。
 
 ### 自指监控的口径处理（2026-09-28 修复）
 
