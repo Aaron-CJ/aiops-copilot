@@ -1,11 +1,14 @@
 package com.aiops.aiopscopilot.controller;
 
 import java.util.List;
+import java.util.Map;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import com.aiops.aiopscopilot.common.result.Result;
+import com.aiops.aiopscopilot.service.AiopsStatePersistence.FeedbackRecord;
+import com.aiops.aiopscopilot.service.DiagnosisFeedbackService;
 import com.aiops.aiopscopilot.service.diagnosis.DiagnosisService;
 import com.aiops.aiopscopilot.service.diagnosis.DiagnosisTask;
 import com.aiops.aiopscopilot.service.diagnosis.DiagnosisTask.Trigger;
@@ -20,12 +23,15 @@ import static org.mockito.Mockito.*;
 class DiagnosisControllerTest {
 
     private DiagnosisService service;
+    private DiagnosisFeedbackService feedbackService;
     private DiagnosisController controller;
 
     @BeforeEach
     void setUp() {
         service = mock(DiagnosisService.class);
+        feedbackService = mock(DiagnosisFeedbackService.class);
         controller = new DiagnosisController(service);
+        controller.setFeedbackService(feedbackService);
     }
 
     private DiagnosisTask task(String id, DiagnosisTask.Status status) {
@@ -151,5 +157,60 @@ class DiagnosisControllerTest {
         assertEquals("boom", view.error());
         assertNull(view.report());
         assertNotNull(view.createdAt());
+    }
+
+    @Test
+    void feedbackMissingTaskReturns404WithoutRecording() {
+        when(service.get("nope")).thenReturn(null);
+
+        Result<DiagnosisController.AiopsStateFeedback> result =
+                controller.feedback("nope", new DiagnosisController.FeedbackRequest("correct", "ok"));
+
+        assertFalse(result.isSuccess());
+        assertEquals(404, result.getCode());
+        verifyNoInteractions(feedbackService);
+    }
+
+    @Test
+    void feedbackWithoutServiceReturns503() {
+        when(service.get("t1")).thenReturn(task("t1", DiagnosisTask.Status.SUCCEEDED));
+        controller.setFeedbackService(null);
+
+        Result<DiagnosisController.AiopsStateFeedback> result =
+                controller.feedback("t1", new DiagnosisController.FeedbackRequest("correct", "ok"));
+
+        assertFalse(result.isSuccess());
+        assertEquals(503, result.getCode());
+    }
+
+    @Test
+    void feedbackTrimsNoteAndMapsSavedRecord() {
+        when(service.get("t1")).thenReturn(task("t1", DiagnosisTask.Status.SUCCEEDED));
+        when(feedbackService.record("t1", "missed", "漏掉慢查询")).thenReturn(
+                new FeedbackRecord("t1", "missed", "漏掉慢查询", "2026-12-21T01:02:03Z", "local"));
+
+        Result<DiagnosisController.AiopsStateFeedback> result =
+                controller.feedback("t1", new DiagnosisController.FeedbackRequest("missed", "  漏掉慢查询  "));
+
+        assertTrue(result.isSuccess());
+        assertEquals("t1", result.getData().taskId());
+        assertEquals("missed", result.getData().verdict());
+        assertEquals("漏掉慢查询", result.getData().note());
+        assertEquals("2026-12-21T01:02:03Z", result.getData().createdAt());
+        assertEquals("local", result.getData().actor());
+    }
+
+    @Test
+    void feedbackSummaryFallsBackWhenServiceMissingAndDelegatesOtherwise() {
+        controller.setFeedbackService(null);
+        Result<Map<String, Object>> fallback = controller.feedbackSummary();
+        assertTrue(fallback.isSuccess());
+        assertEquals(0, fallback.getData().get("total"));
+        assertEquals(Map.of(), fallback.getData().get("byVerdict"));
+        assertEquals(List.of(), fallback.getData().get("recent"));
+
+        when(feedbackService.summary()).thenReturn(Map.of("total", 2));
+        controller.setFeedbackService(feedbackService);
+        assertEquals(2, controller.feedbackSummary().getData().get("total"));
     }
 }
