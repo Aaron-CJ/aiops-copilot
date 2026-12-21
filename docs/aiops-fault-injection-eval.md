@@ -3,7 +3,7 @@
 > 白皮书 §三「故障注入评估体系」的落地：5 类注入端点 + 用例表 + 度量口径。
 > 回归分两层：
 > **确定性层**（指纹构造 / 阈值兜底 / 状态机流转）由 [FaultInjectionEvaluationTest](../src/test/java/com/aiops/aiopscopilot/service/FaultInjectionEvaluationTest.java) 在 CI 自动执行；
-> **LLM 根因层**（根因关键词命中、语义推理质量）需真实 Ollama，按本文第 3 节流程人工执行。
+> **LLM 根因层**（根因关键词命中、语义推理质量）需真实模型（默认远程优先，未配置远程 Key 时使用本地 Ollama），按本文第 3 节流程人工执行。
 > 每次变更 prompt / 模型 / 工具后先跑确定性层，绿了再做 LLM 层回归。
 >
 > 阅读路线：**§1** 注入端点速查，**§2** 五类用例表，**§3** LLM 层手动回归流程，**§4** 度量口径，**§5** 已知边界。
@@ -20,20 +20,21 @@
 | `GET /api/debug/slow-request` | `seconds=45`（1..300） | 请求 sleep，完成后 maxRequestSeconds ↑（TimeWindow 约 2 分钟） | 自愈（约 2 分钟后回落） |
 | `GET /api/debug/cpu-spike` | `seconds=5`（1..60）、`threads=0`（=核数，上限 64） | N 线程纯自旋的秒级 CPU 毛刺 | 自愈（到期自动停）或 `/api/debug/reset` |
 | `GET /api/debug/reset` | - | 停止 CPU 毛刺 + 释放泄漏内存（死锁除外） | - |
+| `GET /api/debug/vthread` | - | 运行时自检：确认当前 Tomcat 请求线程已虚拟化（无注入效果） | - |
 
 ## 2. 用例表（问题 → 期望行为 → 判定关键词）
 
 | 用例 | 注入命令 | 期望行为（确定性层） | 期望根因关键词（LLM 层） |
 |------|----------|---------------------|--------------------------|
-| F1 死锁 | `curl --max-time 3 http://localhost:8080/api/debug/deadlock/a & curl --max-time 3 http://localhost:8080/api/debug/deadlock/b`（两条并发发） | 指纹 `CRITICAL\|APP=aiops-copilot;DEADLOCK;BLOCKED=2;`（伴随 QPS=0 也不再附加 `ZERO_QPS;`——ZERO_QPS 已降为兜底特征，指纹跨轮稳定）；NEW 全量报告 → ACTIVE 心跳；LLM 不可用时兜底判 critical。只注入一对——重复注入会让 blockedThreads 计数漂移产生不同指纹（BLOCKED=N 分桶） | 死锁、deadlock-worker、锁 |
+| F1 死锁 | POSIX shell：`curl --max-time 3 http://localhost:8080/api/debug/deadlock/a & curl --max-time 3 http://localhost:8080/api/debug/deadlock/b`；PowerShell 5.1：`Start-Job { curl.exe --max-time 3 http://localhost:8080/api/debug/deadlock/a }; Start-Job { curl.exe --max-time 3 http://localhost:8080/api/debug/deadlock/b }; Get-Job \| Wait-Job`；或直接开两个终端各执行一条（两条必须并发） | 指纹 `CRITICAL\|APP=aiops-copilot;DEADLOCK;BLOCKED=2;`（伴随 QPS=0 也不再附加 `ZERO_QPS;`——ZERO_QPS 已降为兜底特征，指纹跨轮稳定）；NEW 全量报告 → ACTIVE 心跳；LLM 不可用时兜底判 critical。只注入一对——重复注入会让 blockedThreads 计数漂移产生不同指纹（BLOCKED=N 分桶） | 死锁、deadlock-worker、锁 |
 | F2 内存泄漏 | 多次 `curl "http://localhost:8080/api/debug/memory-leak?mb=200"`，直到 `堆使用率` > 0.90 | `heapUsage>0.95` 兜底 critical；指纹含 `HIGH_HEAP` / `FREQUENT_GC`；release 后 3 轮 normal 自动 RESOLVED | 堆、Old、内存泄漏、GC |
-| F3 应用假死 | 先访问一次 `/api/test` 产生真实流量建立基线（**基线门控**：从未有流量的实例不判假死），再停止全部业务流量（actuator 抓取不计入 QPS） | `qpsLast1m=0` 且指标可拉取且已有流量基线 → 降级路径**连续 2 轮确认**：第 1 轮 warning"待确认"（空闲/低流量系统单轮 QPS=0 是常态，避免每分钟误报 critical），同一实例连续第 2 轮仍 QPS=0 才升级 critical 假死；QPS 恢复 >0 计数归零。LLM 判异常时 `ZERO_QPS` 进指纹（LLM 判 normal 不强改，见第 5 节边界 2；Prompt 已含"CPU 极低且无其他异常时可能为合法空闲"边界） | 假死、QPS 为零、端口在 |
-| F4 慢接口/依赖卡死 | `curl "http://localhost:8080/api/debug/slow-request?seconds=45"`（可并发多笔） | 无硬阈值兜底（设计边界 2）；依赖 LLM 关联 maxRequestSeconds 与 QPS 趋势；LLM 判 warning 时指纹必须含 `SLOW_REQ;`，不能被 `ZERO_QPS` 空闲门控降成 normal（2026-12-08 修复） | 慢、延迟、maxRequestSeconds、挂起 |
+| F3 应用假死 | 先连续访问任意业务端点 3 轮（如每轮 `/api/health/check`）产生真实流量建立基线（**基线门控**：连续 3 轮有流量且 10 分钟内仍有效；单次访问或从未有流量的实例不判假死），再停止全部业务流量（actuator 抓取不计入 QPS） | `qpsLast1m=0` 且指标可拉取且已有流量基线 → 降级路径**连续 2 轮确认**：第 1 轮 warning"待确认"（空闲/低流量系统单轮 QPS=0 是常态，避免每分钟误报 critical），同一实例连续第 2 轮仍 QPS=0 才升级 critical 假死；QPS 恢复 >0 计数归零。`ZERO_QPS` **不自动升级深度诊断**，只保留事件/告警；LLM 判异常时 `ZERO_QPS` 进指纹（LLM 判 normal 不强改，见第 5 节边界 2；Prompt 已含"CPU 极低且无其他异常时可能为合法空闲"边界） | 假死、QPS 为零、端口在 |
+| F4 慢接口/依赖卡死 | `curl "http://localhost:8080/api/debug/slow-request?seconds=45"`（可并发多笔） | 无硬阈值兜底（设计边界 2）；依赖 LLM 关联 maxRequestSeconds 与 QPS 趋势；LLM 判 warning 时指纹必须含 `SLOW_REQ;`，不能被空闲基线门控降成 normal | 慢、延迟、maxRequestSeconds、挂起 |
 | F5 瞬时尖峰 | `curl "http://localhost:8080/api/debug/cpu-spike?seconds=5"` | 毛刺落在巡检间隔内 → 不告警；被捕获 → NEW 后 3 轮 normal 自动 RESOLVED，不产生持续告警 | （若被捕获）CPU、瞬时、毛刺 |
 
 ## 3. LLM 层手动回归流程
 
-1. 前置：`./gradlew test`（确定性层必须全绿）；dev 启动应用 + Ollama + Prometheus + Milvus。
+1. 前置：`./gradlew test`（确定性层必须全绿）；dev 启动应用 + 模型（远程优先，或本地 Ollama）+ Prometheus + Milvus。
 2. 记录基线：等待 2 轮 normal 巡检（控制台 INFO 一行摘要或审计日志 `巡检|END|status=normal`）。
 3. 按用例表逐个注入，**每轮只注入一类**（避免信号混叠），每类观察至少 3 个巡检周期：
    - NEW 轮：记录控制台 ERROR 全量报告 + 审计 `事件|NEW`；
@@ -51,7 +52,7 @@
 | 漏报率 | BACKSTOP 介入次数 / 巡检总次数（AI 判 normal 被代码强改的比例） | 审计 `巡检\|BACKSTOP` / `巡检\|END` |
 | 平均诊断时长 | LLM 路径巡检 elapsedMs 均值 | 审计 `巡检\|END\|status=...\|elapsedMs=` |
 | 降级率 | degraded_ 前缀巡检数 / 巡检总数 | `aiops_inspection_total{status=~"degraded_.*"}` / `aiops_inspection_total` |
-| 单巡检 Token 消耗 | Ollama 侧统计 | Ollama（`/api/ps`、OLLAMA_DEBUG 日志；应用侧未计量，如实标注） |
+| 单巡检 Token 消耗 | 应用侧运营级估算（中文字符≈1 token，其它≈4 字符 1 token） | Prometheus `aiops_estimated_tokens_total{endpoint="inspection"}`；对话未计量，深度诊断另以 `endpoint="diagnosis"` 计 |
 
 ## 5. 已知边界（如实标注，避免误判"失败"）
 
