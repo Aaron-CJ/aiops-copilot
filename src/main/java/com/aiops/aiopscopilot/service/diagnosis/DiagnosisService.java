@@ -123,7 +123,7 @@ public class DiagnosisService {
      * 仍在 Ollama 串行推理通道上存活——上界 ≈ 读超时（16m）× 框架尝试次数 − 任务硬超时
      * （当前配置 16m×2−15m ≈ 17 分钟；读超时异常在框架重试白名单内，每次重试重新计时）。
      * 宽限期内 {@link #hasInflightTask()} 继续 true，巡检据此让路走阈值兜底，避免
-     * qwen3 与僵尸争抢、巡检 LLM 连发超时（2026-11-14 审查修复）。
+     * qwen3 与僵尸争抢、巡检 LLM 连发超时。
      * 可经 {@code aiops.diagnosis.zombie-grace-minutes} 调整。
      */
     private final Duration zombieGrace;
@@ -409,7 +409,7 @@ public class DiagnosisService {
      * <p>
      * 无 PENDING/RUNNING 任务不等于 Ollama 空闲：刚被硬超时放弃的调用（僵尸）仍占着
      * 串行推理通道（见 {@link #zombieGrace}），宽限期内继续让路——否则一次 r1 超时后的
-     * 下一轮巡检就会与僵尸争抢，把"让路"要防的互相拖死场景原样复现（2026-11-14 审查修复）。
+     * 下一轮巡检就会与僵尸争抢，把"让路"要防的互相拖死场景原样复现。
      */
     public boolean hasInflightTask() {
         if (tasks.values().stream().anyMatch(t ->
@@ -522,7 +522,7 @@ public class DiagnosisService {
             try {
                 process(taskId);
             } catch (Throwable t) {
-                // 最后防线（2026-11-14 审查修复）：process 只捕 Exception，Error 级异常
+                // 最后防线：process 只捕 Exception，Error 级异常
                 // （OOM/StackOverflow）或任何未预见的意外都不允许杀死 worker——它是深度
                 // 通道与"推理让路"语义的单点，worker 一死所有任务永远 PENDING、
                 // hasInflightTask 恒 true、巡检每轮被 diagnosis_running 降级且无自动恢复。
@@ -563,7 +563,7 @@ public class DiagnosisService {
         }
         long elapsed = System.currentTimeMillis() - start;
         // 终态先落账，且只取决于推理结果本身：审计/指标/报告等簿记异常不允许把一份
-        // 耗时数分钟的成功报告改写成 FAILED（2026-11-14 审查修复）
+        // 耗时数分钟的成功报告改写成 FAILED
         task = failureReason == null ? task.withSuccess(report, usedModel) : task.withFailure(failureReason);
         tasks.put(taskId, task);
         persist();

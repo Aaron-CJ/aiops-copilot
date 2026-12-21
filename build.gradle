@@ -134,8 +134,7 @@ tasks.register('integrationTest', Test) {
 
 // 禁用 plain 归档：Spring Boot 插件默认在 bootJar 之外还产出 *-plain.jar，
 // 而 Dockerfile 用 `COPY build/libs/*.jar app.jar` 拷贝产物——目录里有两个 jar 时
-// COPY（多源 + 非目录目标）直接构建失败（2026-11-14 审查修复）。本项目不发布普通
-// 构件库，产物只留可执行 fat jar
+// COPY（多源 + 非目录目标）直接构建失败。本项目不发布普通构件库，产物只留可执行 fat jar
 tasks.named('jar', Jar) {
 	enabled = false
 }

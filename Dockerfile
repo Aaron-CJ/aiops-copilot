@@ -45,7 +45,7 @@ EXPOSE 8080
 # healthcheck 调 /actuator/health），镜像内不装 curl/wget 保持体积
 ENV JAVA_TOOL_OPTIONS="-XX:MaxRAMPercentage=75.0"
 
-# JVM 崩溃日志与堆转储落盘（2026-11-13 B13）：/app 其余目录属 root 不可写，
+# JVM 崩溃日志与堆转储落盘：/app 其余目录属 root 不可写，
 # 默认的启动工作目录 hs_err 文件会静默丢失；/app/logs 是 VOLUME 且属 app 用户，
 # 崩溃现场（hs_err / OOM 堆转储）与审计日志落在同一持久卷，重启不丢证据
 ENTRYPOINT ["java", \

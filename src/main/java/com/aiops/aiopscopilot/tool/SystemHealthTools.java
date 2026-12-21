@@ -109,7 +109,7 @@ public class SystemHealthTools {
             threads.add(thread);
         }
         // 计数以实际取到详情的线程为准（getThreadInfo 极端竞态下可能对个别 id 返回 null）——
-        // count 与列表不一致会让模型读到自相矛盾的工具输出（2026-11-14 审查修复）
+        // count 与列表不一致会让模型读到自相矛盾的工具输出
         result.put("deadlockedThreadCount", threads.size());
         result.put("deadlockedThreads", threads);
         return result;

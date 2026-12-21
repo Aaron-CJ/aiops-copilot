@@ -429,7 +429,7 @@ class DiagnosisServiceTest {
     }
 
     /**
-     * （2026-11-14 审查修复 F2）硬超时放弃任务 ≠ Ollama 空闲：cancel 断不掉底层 HTTP，
+     * 硬超时放弃任务 ≠ Ollama 空闲：cancel 断不掉底层 HTTP，
      * 被放弃的调用（僵尸）仍占着串行推理通道——宽限期内 hasInflightTask 继续 true
      * （巡检继续让路走阈值兜底），宽限期外恢复 false。
      */
@@ -451,7 +451,7 @@ class DiagnosisServiceTest {
     }
 
     /**
-     * （2026-11-14 审查修复 F3）workerLoop 的 Throwable 兜底：模型调用路径的 Error 会被
+     * workerLoop 的 Throwable 兜底：模型调用路径的 Error 会被
      * Future 包装成 ExecutionException（属 Exception，走正常 FAILED），真正能杀死 worker 的
      * 是从 process 的 catch(Exception) 之外逃逸的 Error——本用例让快照序列化（buildDeepPrompt
      * 内部只捕 Exception）抛 OOM，验证任务被防御性收敛为 FAILED（worker_error）且 worker
@@ -488,7 +488,7 @@ class DiagnosisServiceTest {
     }
 
     /**
-     * （2026-11-14 审查修复 F4）任务终态后的簿记（审计/指标）抛异常时，不允许把一份
+     * 任务终态后的簿记（审计/指标）抛异常时，不允许把一份
      * 耗时数分钟的成功报告改写成 FAILED（原实现 withSuccess 后的簿记在同一 try 内，
      * 簿记异常会进 catch 分支被 withFailure 覆盖 report=null），worker 也必须继续消费。
      */
