@@ -7,7 +7,8 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * prod 安全启动自检的 fail-fast 契约：这是 prod 唯一的启动期安全防线。
+ * prod 安全启动自检的 fail-fast 契约：这是 prod 唯一的启动期安全防线，
+ * 鉴权装配是"值语义"（token 非空才注册过滤器），守卫被误放宽时必须在这里被发现。
  */
 class ProdSecurityGuardTest {
 

@@ -2,19 +2,28 @@ package com.aiops.aiopscopilot.common.exception;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.http.HttpInputMessage;
+import org.springframework.http.HttpMethod;
 import org.springframework.http.converter.HttpMessageNotReadableException;
+import org.springframework.validation.BindException;
+import org.springframework.validation.MapBindingResult;
 import org.springframework.web.HttpMediaTypeNotAcceptableException;
 import org.springframework.web.HttpMediaTypeNotSupportedException;
 import org.springframework.web.HttpRequestMethodNotSupportedException;
+import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
+import org.springframework.web.bind.MissingServletRequestParameterException;
 import org.springframework.web.context.request.async.AsyncRequestNotUsableException;
+import org.springframework.web.multipart.MaxUploadSizeExceededException;
+import org.springframework.web.servlet.resource.NoResourceFoundException;
 
 import com.aiops.aiopscopilot.common.result.Result;
+import com.aiops.aiopscopilot.common.result.ResultCode;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 /**
  * GlobalExceptionHandler 的 HTTP 语义单测（2026-11-13）。
@@ -96,5 +105,81 @@ class GlobalExceptionHandlerTest {
     void clientAbortIsHandledSilently() {
         assertDoesNotThrow(() -> handler.handleClientAbort(
                 new org.apache.catalina.connector.ClientAbortException("Connection reset by peer")));
+    }
+
+    /** 业务异常：code 与文案原样透传给 body（HTTP 状态恒 200，语义看 body.code） */
+    @Test
+    void businessExceptionPassesCodeAndMessageThrough() {
+        Result<Void> r = handler.handleBusinessException(new BusinessException(409, "该对话正在生成中"));
+
+        assertEquals(409, r.getCode());
+        assertEquals("该对话正在生成中", r.getMessage());
+        assertFalse(r.isSuccess());
+    }
+
+    /** 上传超过容器上限：HTTP 413（@ResponseStatus），body 内是面向用户的 400 文案 */
+    @Test
+    void uploadTooLargeYieldsUserReadableMessage() {
+        Result<Void> r = handler.handleUploadTooLarge(new MaxUploadSizeExceededException(100L * 1024 * 1024));
+
+        assertFalse(r.isSuccess());
+        assertEquals(400, r.getCode(), "body code 必须是前端约定的 400");
+        assertTrue(r.getMessage().contains("13MB"), r.getMessage());
+        assertTrue(r.getMessage().contains("10MB"), r.getMessage());
+    }
+
+    /** 缺少必填参数：400，文案带上参数名 */
+    @Test
+    void missingParameterYields400WithParamName() {
+        Result<Void> r = handler.handleMissingParameterException(
+                new MissingServletRequestParameterException("message", "String"));
+
+        assertEquals(400, r.getCode());
+        assertTrue(r.getMessage().contains("message"), r.getMessage());
+    }
+
+    /** 参数类型不匹配（如 ?mb=abc 传给 int）：400，文案带上参数名 */
+    @Test
+    void typeMismatchYields400WithParamName() {
+        MethodArgumentTypeMismatchException e = mock(MethodArgumentTypeMismatchException.class);
+        when(e.getName()).thenReturn("mb");
+
+        Result<Void> r = handler.handleTypeMismatchException(e);
+
+        assertEquals(400, r.getCode());
+        assertTrue(r.getMessage().contains("mb"), r.getMessage());
+    }
+
+    /** 静态资源不存在（浏览器自动请求 favicon.ico）：404 */
+    @Test
+    void missingStaticResourceYields404() {
+        Result<Void> r = handler.handleNoResourceFoundException(
+                new NoResourceFoundException(HttpMethod.GET, "favicon.ico", "No static resource favicon.ico."));
+
+        assertEquals(404, r.getCode());
+    }
+
+    /** 参数校验失败（@Valid）：400，文案取第一个字段错误 */
+    @Test
+    void validationFailureYields400WithFirstFieldError() {
+        // MapBindingResult 允许任意字段名（BeanPropertyBindingResult 会因目标对象没有该属性而拒绝）
+        MapBindingResult bindingResult = new MapBindingResult(new java.util.HashMap<>(), "request");
+        bindingResult.rejectValue("message", "NotBlank", "消息不能为空");
+        BindException e = new BindException(bindingResult);
+
+        Result<Void> r = handler.handleValidationException(e);
+
+        assertEquals(400, r.getCode());
+        assertEquals("message: 消息不能为空", r.getMessage());
+    }
+
+    /** 未知异常：500 兜底，不再向客户端泄露异常细节 */
+    @Test
+    void unknownExceptionYields500() {
+        Result<Void> r = handler.handleException(new RuntimeException("boom"));
+
+        assertEquals(500, r.getCode());
+        assertFalse(r.isSuccess());
+        assertEquals(ResultCode.INTERNAL_ERROR.getMessage(), r.getMessage());
     }
 }

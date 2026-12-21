@@ -23,7 +23,7 @@ class ApiTokenAuthFilterTest {
     private final ApiTokenAuthFilter filter = new ApiTokenAuthFilter(TOKEN);
 
     private MockHttpServletRequest request() {
-        return new MockHttpServletRequest("GET", "/api/agent/ops");
+        return new MockHttpServletRequest("GET", "/api/chat/conversations");
     }
 
     private void pass(MockHttpServletRequest request) throws Exception {
@@ -88,14 +88,15 @@ class ApiTokenAuthFilterTest {
      * 仅对 SSE 端点放行——token 进 URL 会泄漏到访问日志/浏览器历史，不对全部 API 开放。
      */
     @Test
-    void queryParamTokenPassesOnSsePathOnly() throws Exception {
-        MockHttpServletRequest sseRequest = new MockHttpServletRequest("GET", "/api/ai/rag/stream");
-        sseRequest.setParameter("token", TOKEN);
-        pass(sseRequest);
+    void queryParamTokenPassesOnSsePaths() throws Exception {
+        MockHttpServletRequest assetSse = new MockHttpServletRequest("GET", "/api/chat/assets/stream");
+        assetSse.setParameter("token", TOKEN);
+        pass(assetSse);
 
-        MockHttpServletRequest otherSse = new MockHttpServletRequest("GET", "/api/ai/chat");
-        otherSse.setParameter("token", TOKEN);
-        pass(otherSse);
+        MockHttpServletRequest conversationSse =
+                new MockHttpServletRequest("GET", "/api/chat/conversations/c1234567890/stream");
+        conversationSse.setParameter("token", TOKEN);
+        pass(conversationSse);
     }
 
     /** 非 SSE 端点的 ?token= 一律拒绝：防止 token 经 URL 泄漏面扩大 */
@@ -123,13 +124,13 @@ class ApiTokenAuthFilterTest {
     }
 
     /**
-     * （2026-11-13）：带 context-path 部署时 requestURI 含前缀（如 /app/api/ai/chat），
+     * （2026-11-13）：带 context-path 部署时 requestURI 含前缀（如 /app/api/chat/assets/stream），
      * 白名单必须按 servletPath（映射后路径）匹配——否则 SSE 端点的 ?token= 兜底静默失效。
      */
     @Test
     void sseQueryTokenPathMatchesUnderContextPathDeployment() throws Exception {
-        MockHttpServletRequest sseRequest = new MockHttpServletRequest("GET", "/app/api/ai/rag/stream");
-        sseRequest.setServletPath("/api/ai/rag/stream");
+        MockHttpServletRequest sseRequest = new MockHttpServletRequest("GET", "/app/api/chat/assets/stream");
+        sseRequest.setServletPath("/api/chat/assets/stream");
         sseRequest.setParameter("token", TOKEN);
         pass(sseRequest);
     }
@@ -137,7 +138,7 @@ class ApiTokenAuthFilterTest {
     /** Mock 环境未设 servletPath 时回退 requestURI——无 context-path 部署二者相等，行为不变 */
     @Test
     void sseQueryTokenPathFallsBackToRequestUriWhenServletPathEmpty() throws Exception {
-        MockHttpServletRequest sseRequest = new MockHttpServletRequest("GET", "/api/ai/chat");
+        MockHttpServletRequest sseRequest = new MockHttpServletRequest("GET", "/api/chat/assets/stream");
         sseRequest.setParameter("token", TOKEN);
         pass(sseRequest);
     }
@@ -145,9 +146,58 @@ class ApiTokenAuthFilterTest {
     /** context-path 前缀本身不构成放行理由：非 SSE 路径带任何前缀照样 401 */
     @Test
     void nonSsePathWithContextPrefixStillBlocked() throws Exception {
-        MockHttpServletRequest request = new MockHttpServletRequest("GET", "/app/api/agent/ops");
-        request.setServletPath("/api/agent/ops");
+        MockHttpServletRequest request = new MockHttpServletRequest("GET", "/app/api/chat/conversations");
+        request.setServletPath("/api/chat/conversations");
         request.setParameter("token", TOKEN);
         blocked(request);
+    }
+
+    /**
+     * 会话流式端点带路径参数（/api/chat/conversations/{id}/stream），是按前缀+后缀匹配的
+     * 唯一新端点：EventSource 仍需 ?token= 兜底，其他会话端点一律只认请求头。
+     */
+    @Test
+    void chatConversationStreamPathAcceptsQueryToken() throws Exception {
+        MockHttpServletRequest request = new MockHttpServletRequest("GET", "/api/chat/conversations/c1234567890/stream");
+        request.setParameter("token", TOKEN);
+        pass(request);
+    }
+
+    /** 同一前缀下的非流式端点不得因为路径相似而放行 ?token= */
+    @Test
+    void chatConversationNonStreamPathsRejectQueryToken() throws Exception {
+        MockHttpServletRequest list = new MockHttpServletRequest("GET", "/api/chat/conversations");
+        list.setParameter("token", TOKEN);
+        blocked(list);
+
+        MockHttpServletRequest stop = new MockHttpServletRequest("POST", "/api/chat/conversations/c123/stop");
+        stop.setParameter("token", TOKEN);
+        blocked(stop);
+
+        MockHttpServletRequest messages = new MockHttpServletRequest("POST", "/api/chat/conversations/c123/messages");
+        messages.setParameter("token", TOKEN);
+        blocked(messages);
+    }
+
+    /** 形似但不符合"前缀 + 非空 id + /stream"的路径不放行 */
+    @Test
+    void chatStreamLookalikePathsRejectQueryToken() throws Exception {
+        MockHttpServletRequest emptyId = new MockHttpServletRequest("GET", "/api/chat/conversations//stream");
+        emptyId.setParameter("token", TOKEN);
+        blocked(emptyId);
+
+        MockHttpServletRequest extraSegment = new MockHttpServletRequest("GET", "/api/chat/conversations/c123/stream/extra");
+        extraSegment.setParameter("token", TOKEN);
+        blocked(extraSegment);
+    }
+
+    /** 带 context-path 部署时，会话流式端点同样按 servletPath 匹配 */
+    @Test
+    void chatConversationStreamMatchesUnderContextPathDeployment() throws Exception {
+        MockHttpServletRequest request =
+                new MockHttpServletRequest("GET", "/app/api/chat/conversations/c123/stream");
+        request.setServletPath("/api/chat/conversations/c123/stream");
+        request.setParameter("token", TOKEN);
+        pass(request);
     }
 }

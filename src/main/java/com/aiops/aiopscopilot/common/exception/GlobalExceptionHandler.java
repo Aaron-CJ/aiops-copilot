@@ -16,6 +16,7 @@ import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
+import org.springframework.web.multipart.MaxUploadSizeExceededException;
 import org.springframework.web.servlet.resource.NoResourceFoundException;
 
 /**
@@ -33,14 +34,25 @@ public class GlobalExceptionHandler {
      * 处理自定义业务异常。
      * <p>
      * HTTP 状态码刻意返回 200：业务失败不是协议/服务故障，错误语义由响应体中的
-     * 业务 code（ResultCode.BUSINESS_ERROR=1000）表达，前端按 body.code 分支即可，
-     * 避免 HTTP 4xx/5xx 被浏览器/网关拦截后拿不到结构化错误信息。
+     * 业务 code 表达（通常直接复用 HTTP 风格数字：400/403/404/409/503 等），
+     * 前端按 body.code 分支即可，避免 HTTP 4xx/5xx 被浏览器/网关拦截后拿不到结构化错误信息。
      */
     @ExceptionHandler(BusinessException.class)
     @ResponseStatus(HttpStatus.OK)
     public Result<Void> handleBusinessException(BusinessException e) {
         log.warn("业务异常: code={}, message={}", e.getCode(), e.getMessage());
         return Result.fail(e.getCode(), e.getMessage());
+    }
+
+    /**
+     * 上传超过容器上限（spring.servlet.multipart.max-file-size）：回 413 + 可读文案。
+     * 不单独处理会落进兜底 Exception handler 误报 500，前端只能显示"系统异常"。
+     */
+    @ExceptionHandler(MaxUploadSizeExceededException.class)
+    @ResponseStatus(HttpStatus.CONTENT_TOO_LARGE)
+    public Result<Void> handleUploadTooLarge(MaxUploadSizeExceededException e) {
+        log.warn("上传文件超过容器上限: {}", e.getMessage());
+        return Result.fail(400, "上传文件过大，请缩小文件后重试（图片不超过 13MB，知识资料不超过 10MB）");
     }
 
     /**
@@ -140,7 +152,7 @@ public class GlobalExceptionHandler {
      * 包括本 handler 的 JSON——都会二次失败并刷 "Failure in @ExceptionHandler"。
      * 降为 debug 记录并静默完成，不再落 500 兜底（2026-11-14 断连实测：
      * 此前产生"系统未知异常" ERROR + handler 二次失败双重噪音）。
-     * 注：配合 SSE 心跳（AiChatController），断开在 ≤15s 的下一次心跳写时即被发现。
+     * 注：配合 SSE 心跳（ChatController），断开在 ≤15s 的下一次心跳写时即被发现。
      */
     @ExceptionHandler(org.springframework.web.context.request.async.AsyncRequestNotUsableException.class)
     public void handleClientDisconnect(
