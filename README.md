@@ -90,7 +90,7 @@ curl http://localhost:8080/api/health/check
 ## 测试
 
 ```powershell
-./gradlew test              # 358 个单元测试，零基础设施依赖（CI 自动执行：.github/workflows/ci.yml）
+./gradlew test              # 374 个单元测试，零基础设施依赖（CI 自动执行：.github/workflows/ci.yml）
 ./gradlew integrationTest   # 2 个集成测试：Spring 装配冒烟（需 Milvus 在线）+ 虚拟线程演示基准
 node --test src/test/frontend/*.test.mjs   # 30 个前端单测（Node 22 内置 test runner，无 npm 依赖）
 ```
@@ -118,7 +118,7 @@ node --test src/test/frontend/*.test.mjs   # 30 个前端单测（Node 22 内置
 | `GET /api/diagnosis/feedback/summary` | 诊断反馈汇总与最近反馈列表 |
 | `GET /api/dashboard/overview` | 实时看板数据：最近一轮巡检、统计、目标指标与历史、事件列表（供前端首页看板） |
 | `GET /api/dashboard/observability` | 外部观测源只读摘要（Alertmanager 活跃告警、Loki 最近错误日志、Tempo 最近链路、可选发布变更清单；地址留空即禁用） |
-| `POST /api/admin/backup` | 手动触发头像目录备份（需 token） |
+| `POST /api/admin/backup` | 手动触发本地数据备份：助手头像 + 用户自建知识资料 + AIOps 运行状态（需 token） |
 | `GET /api/health/check` | 依赖与运行状态自检：Ollama/远程模型、Milvus、Prometheus、巡检、aiRuntime、诊断队列、可选观测源、JVM 与磁盘 |
 | `GET /api/debug/*` | 故障注入夹具与运行时自检（`/vthread` 确认 Tomcat 请求线程已虚拟化），dev profile + `AIOPS_DEBUG_ENABLED=true` 双重门控，默认关；生产 404。用例见评估手册 |
 
@@ -170,9 +170,9 @@ node --test src/test/frontend/*.test.mjs   # 30 个前端单测（Node 22 内置
 | `management.endpoints.web.exposure.include` | `health,info,prometheus` | — |
 | `spring.web.resources.cache.cachecontrol.no-cache` | `true` | — |
 
-**运行时数据**：会话与消息保存在进程内存（重启后清空，前端自动回新对话）；事件、深度诊断任务与诊断反馈持久化在 `data/aiops-state/`（`incidents.json`、`diagnosis-tasks.json`、`feedback.json`，临时文件 + 原子重命名写回）；用户自建知识资料保存在 `data/knowledge-docs/documents.json`（同样原子写回，当前不在头像备份范围内，请按需自行备份）；四种工作模式的助手头像按 `assistant-<mode>.png` 存于 `data/assistant-avatars/`，统一按无损 PNG 保存：居中裁成 1:1、最大 256px，带内容哈希版本、ETag 与增删改审计。告警输出仅写本地日志与审计日志，不接入外部推送渠道。
+**运行时数据**：会话与消息保存在进程内存（重启后清空，前端自动回新对话）；事件、深度诊断任务与诊断反馈持久化在 `data/aiops-state/`（`incidents.json`、`diagnosis-tasks.json`、`feedback.json`，临时文件 + 原子重命名写回）；用户自建知识资料保存在 `data/knowledge-docs/documents.json`（同样原子写回，是本地唯一副本，已纳入备份）；四种工作模式的助手头像按 `assistant-<mode>.png` 存于 `data/assistant-avatars/`，统一按无损 PNG 保存：居中裁成 1:1、最大 256px，带内容哈希版本、ETag 与增删改审计。告警输出仅写本地日志与审计日志，不接入外部推送渠道。
 
-**备份**：默认每天 03:17 备份助手头像目录到 `data/backups/backup-<时间戳>/`，保留最近 7 份；可手动 `POST /api/admin/backup` 触发（需 token）。`AIOPS_BACKUP_ENABLED=false` 可关定时，`AIOPS_BACKUP_CRON` 改 cron，`AIOPS_BACKUP_DIR` / `AIOPS_BACKUP_RETAIN` 改目录与份数。恢复时停应用，把备份里的头像目录复制回 `data/assistant-avatars` 即可。
+**备份**：默认每天 03:17 把助手头像（`data/assistant-avatars`）、用户自建知识资料（`data/knowledge-docs`）与 AIOps 运行状态（`data/aiops-state`）备份到 `data/backups/backup-<时间戳>/` 下同名子目录（`assistant-avatars/`、`knowledge-docs/`、`aiops-state/`；源目录不存在则跳过），保留最近 7 份；可手动 `POST /api/admin/backup` 触发（需 token）。`AIOPS_BACKUP_ENABLED=false` 可关定时，`AIOPS_BACKUP_CRON` 改 cron，`AIOPS_BACKUP_DIR` / `AIOPS_BACKUP_RETAIN` 改目录与份数。恢复时停应用，把备份里的 `assistant-avatars`、`knowledge-docs`、`aiops-state` 三个目录分别复制回 `data/assistant-avatars`、`data/knowledge-docs`、`data/aiops-state` 即可（若自定义过 `AIOPS_AVATAR_DIR` / `AIOPS_KNOWLEDGE_DIR` / `AIOPS_STATE_DIR`，复制回对应目录）；知识资料恢复后调用一次 `POST /api/ai/ingest` 与向量库对齐。
 
 **网络与鉴权**：`server.address` 默认 `127.0.0.1`，本机零配置即可用；手机/局域网访问必须设 `SERVER_ADDRESS=0.0.0.0`，且必须同时设 `AIOPS_API_TOKEN`，否则 `NetworkExposureGuard` 会在启动完成时拒绝运行（受信任局域网临时调试可显式设 `AIOPS_ALLOW_LAN_WITHOUT_TOKEN=true`）。生产务必 `SPRING_PROFILES_ACTIVE=prod` + 强 token + 非默认 Milvus 密码，`ProdSecurityGuard` 会 fail-fast。
 

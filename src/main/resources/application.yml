@@ -94,14 +94,14 @@ aiops:
     # 四种工作模式的助手头像目录，裁到 256px 并保存为无损 PNG
     avatar-dir: ${AIOPS_AVATAR_DIR:data/assistant-avatars}
   backup:
-    # 头像资源备份：默认每天 03:17；只备份助手头像目录，保留最近 7 份（AIOps 事件/诊断任务另存 state-dir）
+    # 本地数据备份：默认每天 03:17；备份助手头像（avatar-dir）、用户自建知识资料（knowledge.dir）与 AIOps 运行状态（state-dir），保留最近 7 份
     enabled: ${AIOPS_BACKUP_ENABLED:true}
     dir: ${AIOPS_BACKUP_DIR:data/backups}
     retain: ${AIOPS_BACKUP_RETAIN:7}
     cron: ${AIOPS_BACKUP_CRON:0 17 3 * * *}
   state-dir: ${AIOPS_STATE_DIR:data/aiops-state}
   knowledge:
-    # 用户自建知识资料（documents.json）落盘目录；知识资料与内置知识库统一由 /api/ai/ingest 切片入 Milvus
+    # 用户自建知识资料（documents.json）落盘目录，属于本地唯一副本，已纳入 backup 备份范围；知识资料与内置知识库统一由 /api/ai/ingest 切片入 Milvus
     dir: ${AIOPS_KNOWLEDGE_DIR:data/knowledge-docs}
   diagnosis:
     # 深度诊断任务队列（DiagnosisService，白皮书 4.2），均可用环境变量覆盖

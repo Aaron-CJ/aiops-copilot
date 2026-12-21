@@ -24,9 +24,16 @@ import org.springframework.stereotype.Service;
 import com.aiops.aiopscopilot.common.audit.AuditLogger;
 
 /**
- * 头像资源备份：只拷贝助手头像目录，按时间戳分目录保存，自动清理超出保留份数的旧备份。
+ * 本地数据备份：把本机上的"唯一副本"运行数据按时间戳分目录复制，自动清理超出保留份数的旧备份。
  * <p>
- * 不是 AIOps 核心数据备份：事件与诊断任务见 {@code AiopsStatePersistence}。
+ * 覆盖三类数据（源目录不存在时跳过该类）：
+ * <ul>
+ *   <li>助手头像：{@code aiops.chat.avatar-dir}，备份到 {@code assistant-avatars/}</li>
+ *   <li>用户自建知识资料：{@code aiops.knowledge.dir}（documents.json），备份到 {@code knowledge-docs/}</li>
+ *   <li>AIOps 运行状态：{@code aiops.state-dir}（事件、深度诊断任务、诊断反馈），备份到 {@code aiops-state/}</li>
+ * </ul>
+ * 备份目录内子目录名固定，恢复时不依赖当前配置的源目录名（见 README「备份」一节）。
+ * 类名与接口路径保留兼容。
  */
 @NullMarked
 @Service
@@ -35,8 +42,15 @@ public class AvatarBackupService {
     private static final Logger log = LoggerFactory.getLogger(AvatarBackupService.class);
     private static final DateTimeFormatter STAMP = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss-SSS");
 
+    /** 备份目录内的固定子目录名，恢复时按此对回各源目录 */
+    static final String AVATAR_BACKUP_DIR = "assistant-avatars";
+    static final String KNOWLEDGE_BACKUP_DIR = "knowledge-docs";
+    static final String STATE_BACKUP_DIR = "aiops-state";
+
     private final AuditLogger auditLogger;
     private final Path avatarDir;
+    private final Path knowledgeDir;
+    private final Path stateDir;
     private final Path backupRoot;
     private final int retain;
     private final boolean enabled;
@@ -44,14 +58,22 @@ public class AvatarBackupService {
     public AvatarBackupService(
             AuditLogger auditLogger,
             @Value("${aiops.chat.avatar-dir:data/assistant-avatars}") String avatarDir,
+            @Value("${aiops.knowledge.dir:data/knowledge-docs}") String knowledgeDir,
+            @Value("${aiops.state-dir:data/aiops-state}") String stateDir,
             @Value("${aiops.backup.dir:data/backups}") String backupDir,
             @Value("${aiops.backup.retain:7}") int retain,
             @Value("${aiops.backup.enabled:true}") boolean enabled) {
         this.auditLogger = auditLogger;
-        this.avatarDir = Path.of(avatarDir.isBlank() ? "data/assistant-avatars" : avatarDir).toAbsolutePath();
-        this.backupRoot = Path.of(backupDir.isBlank() ? "data/backups" : backupDir).toAbsolutePath();
+        this.avatarDir = resolveDir(avatarDir, "data/assistant-avatars");
+        this.knowledgeDir = resolveDir(knowledgeDir, "data/knowledge-docs");
+        this.stateDir = resolveDir(stateDir, "data/aiops-state");
+        this.backupRoot = resolveDir(backupDir, "data/backups");
         this.retain = Math.max(1, retain);
         this.enabled = enabled;
+    }
+
+    private static Path resolveDir(String configured, String fallback) {
+        return Path.of(configured.isBlank() ? fallback : configured).toAbsolutePath();
     }
 
     /** 每天 03:17 自动备份；应用启动后不立刻跑，避免拖慢首屏。 */
@@ -65,7 +87,7 @@ public class AvatarBackupService {
             auditLogger.backupFinished(dir.getFileName().toString(), "scheduled", "OK");
         } catch (RuntimeException e) {
             auditLogger.backupFinished("none", "scheduled", "FAILED: " + e.getMessage());
-            log.error("[AvatarBackupService] 定时头像备份失败：{}", e.toString());
+            log.error("[AvatarBackupService] 定时数据备份失败：{}", e.toString());
         }
     }
 
@@ -74,14 +96,22 @@ public class AvatarBackupService {
         Path dir = backupRoot.resolve("backup-" + LocalDateTime.now().format(STAMP));
         try {
             Files.createDirectories(dir);
-            if (Files.isDirectory(avatarDir)) {
-                copyDirectory(avatarDir, dir.resolve(avatarDir.getFileName()));
-            }
+            copyIfDirectory(avatarDir, dir.resolve(AVATAR_BACKUP_DIR));
+            copyIfDirectory(knowledgeDir, dir.resolve(KNOWLEDGE_BACKUP_DIR));
+            copyIfDirectory(stateDir, dir.resolve(STATE_BACKUP_DIR));
             pruneOldBackups();
-            log.info("[AvatarBackupService] 头像备份完成：{}", dir);
+            log.info("[AvatarBackupService] 数据备份完成：{}", dir);
             return dir;
         } catch (IOException e) {
             throw new IllegalStateException("备份失败：" + e.getMessage(), e);
+        }
+    }
+
+    private static void copyIfDirectory(Path source, Path target) throws IOException {
+        if (Files.isDirectory(source)) {
+            copyDirectory(source, target);
+        } else {
+            log.debug("[AvatarBackupService] 源目录不存在，跳过备份：{}", source);
         }
     }
 

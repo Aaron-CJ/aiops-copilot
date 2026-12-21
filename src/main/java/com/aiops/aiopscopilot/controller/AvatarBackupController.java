@@ -10,7 +10,7 @@ import com.aiops.aiopscopilot.common.audit.AuditLogger;
 import com.aiops.aiopscopilot.common.result.Result;
 import com.aiops.aiopscopilot.service.AvatarBackupService;
 
-/** 运维接口：手动触发一次头像资源备份（与定时任务共用同一实现；接口路径保留兼容）。 */
+/** 运维接口：手动触发一次本地数据备份（助手头像 + 用户自建知识资料 + AIOps 运行状态；与定时任务共用同一实现，接口路径保留兼容）。 */
 @NullMarked
 @RestController
 public class AvatarBackupController {
