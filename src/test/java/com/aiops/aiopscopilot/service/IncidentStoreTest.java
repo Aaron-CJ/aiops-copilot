@@ -3,6 +3,7 @@ package com.aiops.aiopscopilot.service;
 import com.aiops.aiopscopilot.common.audit.AuditLogger;
 import com.aiops.aiopscopilot.service.IncidentStore.Incident;
 import com.aiops.aiopscopilot.service.IncidentStore.IncidentStatus;
+import com.aiops.aiopscopilot.service.chat.InteractiveTraffic;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Method;
@@ -110,8 +111,11 @@ class IncidentStoreTest {
         store.bumpNormalAndResolve(Set.of()); // 1 轮 normal
         // 故障再次出现：recordOrUpdate 把计数重置为 0
         store.recordOrUpdate(fp, "warning", "CPU", "CPU 92%", "扩容");
-        List<Incident> r = store.bumpNormalAndResolve(Set.of());
-        assertTrue(r.isEmpty(), "故障再次出现后 normal 计数应从头开始，不应立即 RESOLVED");
+
+        assertTrue(store.bumpNormalAndResolve(Set.of()).isEmpty(), "重置后第 1 轮 normal 不能归档");
+        assertTrue(store.bumpNormalAndResolve(Set.of()).isEmpty(), "重置后第 2 轮 normal 仍不能归档");
+        assertEquals(1, store.bumpNormalAndResolve(Set.of()).size(),
+                "第 3 轮才达到阈值；若计数没重置，第 2 轮就会提前 RESOLVED");
     }
 
     // ==================== A2. IncidentStore 加固行为：durationOf、RESOLVED TTL、并发更新 ====================
@@ -162,9 +166,10 @@ class IncidentStoreTest {
     void durationOf_usesLastSeen_notNow() {
         IncidentStore store = new IncidentStore();
         Incident inc = store.recordOrUpdate("CRITICAL|X", "critical", "s", "rc", "sg");
-        // lastSeen 由 recordOrUpdate 刷为 now，firstSeen==lastSeen，时长应≈0 而非随调用时刻增长
+        // lastSeen 由 recordOrUpdate 刷为 now，firstSeen==lastSeen，时长必须精确为 0；
+        // `< 1000ms` 对 firstSeen→now 的错误实现同样成立，测不出任何东西。
         java.time.Duration d = IncidentStore.durationOf(inc);
-        assertTrue(d.toMillis() < 1000, "durationOf 应≈0（firstSeen==lastSeen），而非 firstSeen→now: " + d);
+        assertEquals(java.time.Duration.ZERO, d, "firstSeen==lastSeen 时 durationOf 必须是 0: " + d);
     }
 
     /** RESOLVED 超过 TTL 后应被清除，且复发按全新 NEW 处理（不沿用旧 lastSeen）。 */
@@ -220,14 +225,27 @@ class IncidentStoreTest {
             f2.get();
         }
 
-        // 无异常、map 中该键存在即通过——computeIfPresent 保证单键原子，
-        // 不会出现 put 覆盖 compute 导致的"复活已 RESOLVED"或计数错乱
+        // 无异常、map 中该键存在只是最低要求；再校验最终快照自身必须自洽：
+        // RESOLVED 只能有 3 轮计数，ACTIVE/NEW 不可能已经 3 轮；任何状态 lastSeen 都不能早于 firstSeen。
         Incident final_ = findIncident(store, fp);
         assertNotNull(final_, "并发后记录应存在");
+        if (final_.status() == IncidentStatus.RESOLVED) {
+            assertEquals(IncidentStore.RESOLVED_NORMAL_ROUNDS, final_.consecutiveNormalRounds(),
+                    "RESOLVED 必然恰好累计到阈值");
+        } else {
+            assertTrue(final_.consecutiveNormalRounds() < IncidentStore.RESOLVED_NORMAL_ROUNDS,
+                    "非 RESOLVED 的计数不能越过阈值: " + final_.consecutiveNormalRounds());
+        }
+        assertFalse(final_.lastSeen().isBefore(final_.firstSeen()), "lastSeen 不能早于 firstSeen");
     }
 
     private static void await(java.util.concurrent.CountDownLatch l) {
-        try { l.await(); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        try {
+            l.await();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("并发测试线程被中断", e);
+        }
     }
 
     private static Incident findIncident(IncidentStore store, String fp) {
@@ -377,7 +395,7 @@ class IncidentStoreTest {
      * audit 传真实实例（AuditLogger 无 Spring 依赖，可直接 new），避免 NPE。
      */
     private OpsScheduler newSchedulerWithNulls() {
-        return new OpsScheduler(null, null, null, null, null, new AuditLogger(), null, 45);
+        return new OpsScheduler(null, null, null, null, null, new AuditLogger(), null, 45, new InteractiveTraffic(0));
     }
 
     private String invokeBackstop(OpsScheduler sched, String aiStatus, Map<String, Object> block) throws Exception {

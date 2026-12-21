@@ -5,6 +5,7 @@ import java.util.Map;
 import org.junit.jupiter.api.Test;
 
 import com.aiops.aiopscopilot.common.audit.AuditLogger;
+import com.aiops.aiopscopilot.service.chat.InteractiveTraffic;
 import com.aiops.aiopscopilot.service.diagnosis.DiagnosisService;
 
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
@@ -36,14 +37,15 @@ class OpsSchedulerBlindPreflightTest {
         OpsAlertReporter reporter = mock(OpsAlertReporter.class);
 
         OpsScheduler scheduler = new OpsScheduler(null, collector, reporter, metrics,
-                new IncidentStore(), new AuditLogger(), diagnosis, 45);
+                new IncidentStore(), new AuditLogger(), diagnosis, 45, new InteractiveTraffic(0));
 
         scheduler.runInspection();
 
         assertEquals(1.0, registry.get("aiops_inspection_total")
                 .tag("status", "degraded_blind").counter().count(),
                 "全 -1 快照必须收敛为 degraded_blind，而不是 parse_error/normal");
-        // 前置闸必须在 diagnosisService.hasInflightTask() / LLM 调用之前短路；
+        assertEquals("degraded_blind", metrics.lastInspection().get("status"));
+        // 前置闸必须在 diagnosisService.hasInflightTask() / 交互让路 / LLM 调用之前短路；
         // 这里用"从未查询在途状态"证明没有走到后续路径
         verify(diagnosis, never()).hasInflightTask();
         verify(reporter, never()).report(anyString(), anyString(), anyString(),

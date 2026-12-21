@@ -6,6 +6,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 import com.aiops.aiopscopilot.common.audit.AuditLogger;
+import com.aiops.aiopscopilot.service.chat.InteractiveTraffic;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -22,17 +23,20 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class OpsSchedulerExtractJsonTest {
 
     private static Method extractJson;
+    private static OpsScheduler scheduler;
 
     @BeforeAll
     static void setUp() throws Exception {
         extractJson = OpsScheduler.class.getDeclaredMethod("extractJson", String.class);
         extractJson.setAccessible(true);
-        // Method 对象可跨实例复用；extractJson 是纯函数字符串处理，不触碰任何实例字段
+        // Method 对象可跨实例复用；extractJson 是纯函数字符串处理，不触碰任何实例字段。
+        // Scheduler 同样只建一次：每次调用都 new 一个 scheduler/audit 属于无意义开销。
+        scheduler = new OpsScheduler(null, null, null, null, null, new AuditLogger(), null, 45,
+                new InteractiveTraffic(0));
     }
 
     private static String extract(String reply) {
         try {
-            OpsScheduler scheduler = new OpsScheduler(null, null, null, null, null, new AuditLogger(), null, 45);
             return (String) extractJson.invoke(scheduler, reply);
         } catch (java.lang.reflect.InvocationTargetException e) {
             throw new RuntimeException(e.getCause());

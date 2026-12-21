@@ -1,6 +1,6 @@
 package com.aiops.aiopscopilot.service;
 
-import java.time.LocalDateTime;
+import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -96,7 +96,7 @@ public class SnapshotCollector {
             targetsBlock.put(t.name(), collected.get(t.name()));
         }
         Map<String, Object> snapshot = new LinkedHashMap<>();
-        snapshot.put("queryTimestamp", LocalDateTime.now().toString());
+        snapshot.put("queryTimestamp", Instant.now().toString());
         snapshot.put("targets", targetsBlock);
         return snapshot;
     }

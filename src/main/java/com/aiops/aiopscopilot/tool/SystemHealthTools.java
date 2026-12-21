@@ -25,7 +25,7 @@ public class SystemHealthTools {
 
     /**
      * 获取服务器 CPU 占用率与内存剩余。
-     * 由 opsAgentClient（/api/agent/ops 交互问答）注册为可调用工具，
+     * 由 opsAgentClient（/api/chat 的 OPS 模式）注册为可调用工具，
      * 用户提问"服务器健康"等运维问题时模型自动调用本方法获取真实指标，避免幻觉。
      * 注意：巡检用的 qwenChatClient 刻意不挂工具——巡检数据由调度器预拉后直接塞 Prompt。
      */

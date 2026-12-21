@@ -2,7 +2,11 @@ package com.aiops.aiopscopilot.service.diagnosis;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayDeque;
 import java.util.Comparator;
+import java.util.Deque;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
@@ -13,18 +17,20 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Function;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.chat.client.ChatClient;
-import org.springframework.ai.ollama.api.OllamaChatOptions;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import com.aiops.aiopscopilot.common.audit.AuditLogger;
+import com.aiops.aiopscopilot.service.AiopsStatePersistence;
 import com.aiops.aiopscopilot.service.MetricsObservability;
+import com.aiops.aiopscopilot.service.chat.DeepChatGateway;
 import com.aiops.aiopscopilot.service.MetricsService;
 import com.aiops.aiopscopilot.service.OpsAlertReporter;
 import com.aiops.aiopscopilot.service.SnapshotCollector;
@@ -40,8 +46,9 @@ import tools.jackson.databind.ObjectMapper;
  * （Ollama 本身串行推理，多 worker 只会排队争抢）→ SUCCEEDED/FAILED 后报告落控制台 + 审计日志，
  * 调用方通过 GET /api/diagnosis/{taskId} 轮询结果。
  * <p>
- * 为什么是内存态：与 IncidentStore 的取舍一致——任务是进程内工作单元，重启时未完成的诊断
- * 让下一轮巡检重新升级即可；不引入数据库/消息队列等外部依赖。
+ * 任务经 {@link AiopsStatePersistence} 持久化到 data/aiops-state/diagnosis-tasks.json：
+ * 重启时 RUNNING 任务标记 FAILED（instance_restarted），PENDING 任务重新入队（队列满则标记
+ * restore_queue_full），终态任务保留供控制台查询。
  * <p>
  * 防抖（仅自动升级）：同一指纹有 PENDING/RUNNING 任务、或在防抖窗口内
  * （默认 10 分钟，{@code aiops.diagnosis.dedup-window-minutes}）已提交过，则拒绝重复升级——
@@ -49,7 +56,7 @@ import tools.jackson.databind.ObjectMapper;
  * 手动提交不走防抖，但受"自动升级预留槽位"限流（见 {@link #reservedAutoSlots}）。
  * <p>
  * 可调参数（{@code aiops.diagnosis.*}，见 application.yml）：队列容量、防抖窗口、
- * worker 硬超时、终态保留条数、超时后僵尸宽限。
+ * 每小时上限、严格远程开关、worker 硬超时、终态保留条数、超时后僵尸宽限。
  */
 @Service
 public class DiagnosisService {
@@ -62,6 +69,22 @@ public class DiagnosisService {
     private final long dedupWindowMinutes;
     /** 终态任务在内存中最多保留条数（按完成时间淘汰最旧，默认 100） */
     private final int maxFinishedTasks;
+    /**
+     * 同一指纹自动升级的每小时上限（默认 1；0 表示不限）。
+     * <p>
+     * 防抖窗口只挡住 10 分钟内的重复提交，同一起持续故障仍可能每小时唤醒 6 次 r1；
+     * 本地 CPU 推理单次数分钟，必须再有一道"每指纹每小时"的硬闸门，避免巡检链路
+     * 长时间占用 Ollama。
+     */
+    private final int maxAutoPerFingerprintPerHour;
+    /**
+     * 自动升级是否必须存在远程模型（默认 false：自动与手动都走完整
+     * 远程优先 → 本地兜底链；设为 true 时自动升级禁止回落本地，手动触发仍可用本地）。
+     * <p>
+     * 严格远程模式用于高可用部署：纯本地环境可显式开启，避免自动升级落到
+     * deepseek-r1:8b 长时间占用 CPU 并让巡检持续让路。
+     */
+    private final boolean autoRequiresRemote;
 
     /**
      * 队列为自动升级预留的槽位数：通常为容量的 1/4、至少 1（2026-11-13），
@@ -82,7 +105,7 @@ public class DiagnosisService {
         return Math.min(Math.max(0, queueCapacity - 1), Math.max(1, queueCapacity / 4));
     }
 
-    private final ChatClient deepModel;
+    private final DeepChatGateway deepChat;
     private final SnapshotCollector snapshotCollector;
     private final OpsAlertReporter reporter;
     private final AuditLogger audit;
@@ -100,7 +123,7 @@ public class DiagnosisService {
      * 仍在 Ollama 串行推理通道上存活——上界 ≈ 读超时（16m）× 框架尝试次数 − 任务硬超时
      * （当前配置 16m×2−15m ≈ 17 分钟；读超时异常在框架重试白名单内，每次重试重新计时）。
      * 宽限期内 {@link #hasInflightTask()} 继续 true，巡检据此让路走阈值兜底，避免
-     * qwen3 与僵尸争抢、45s 连发超时（2026-11-14 审查修复）。
+     * qwen3 与僵尸争抢、巡检 LLM 连发超时（2026-11-14 审查修复）。
      * 可经 {@code aiops.diagnosis.zombie-grace-minutes} 调整。
      */
     private final Duration zombieGrace;
@@ -110,8 +133,12 @@ public class DiagnosisService {
 
     private final BlockingQueue<String> pendingTaskIds;
     private final Map<String, DiagnosisTask> tasks = new ConcurrentHashMap<>();
+    /** 可选的持久化层（单测直接构造时为 null，纯内存）。 */
+    private volatile AiopsStatePersistence persistence;
     /** fingerprint → 最近一次自动提交时间（防抖窗口） */
     private final Map<String, Instant> lastEscalatedAt = new ConcurrentHashMap<>();
+    /** fingerprint → 最近一小时自动提交时间队列（每小时上限） */
+    private final Map<String, Deque<Instant>> autoSubmissionTimes = new ConcurrentHashMap<>();
 
     // 单个守护 worker（虚拟线程）：任务 99% 时间阻塞在 Ollama HTTP 等待上，
     // 虚拟线程阻塞期间不占载体线程；Ollama 本身串行推理，多 worker 只会排队争抢。
@@ -123,9 +150,9 @@ public class DiagnosisService {
             Thread.ofVirtual().name("deep-llm-call", 0).factory());
     private volatile boolean running;
 
-    // 存在两个构造器时 Spring 不会自动挑选，必须显式标注生产用的这一个
+    // 存在多个构造器时 Spring 不会自动挑选，必须显式标注生产用的这一个
     @Autowired
-    public DiagnosisService(@Qualifier("deepseekChatClient") ChatClient deepModel,
+    public DiagnosisService(@Qualifier("deepChatGateway") DeepChatGateway deepChat,
                             SnapshotCollector snapshotCollector,
                             OpsAlertReporter reporter,
                             AuditLogger audit,
@@ -134,18 +161,35 @@ public class DiagnosisService {
                             @Value("${aiops.diagnosis.dedup-window-minutes:10}") long dedupWindowMinutes,
                             @Value("${aiops.diagnosis.worker-timeout-minutes:15}") long workerTimeoutMinutes,
                             @Value("${aiops.diagnosis.max-finished-tasks:100}") int maxFinishedTasks,
-                            @Value("${aiops.diagnosis.zombie-grace-minutes:20}") long zombieGraceMinutes) {
-        this(deepModel, snapshotCollector, reporter, audit, metricsService,
+                            @Value("${aiops.diagnosis.zombie-grace-minutes:20}") long zombieGraceMinutes,
+                            @Value("${aiops.diagnosis.max-auto-per-fingerprint-per-hour:1}")
+                                    int maxAutoPerFingerprintPerHour,
+                            @Value("${aiops.diagnosis.auto-requires-remote:false}") boolean autoRequiresRemote) {
+        this(deepChat, snapshotCollector, reporter, audit, metricsService,
                 Duration.ofMinutes(workerTimeoutMinutes), queueCapacity, dedupWindowMinutes,
-                maxFinishedTasks, Duration.ofMinutes(zombieGraceMinutes));
+                maxFinishedTasks, Duration.ofMinutes(zombieGraceMinutes),
+                maxAutoPerFingerprintPerHour, autoRequiresRemote);
     }
 
-    /** 测试入口：直接注入全部可调参数（生产路径始终走上方构造器的 yml 默认值） */
+    /** 测试入口：直接注入全部可调参数（生产路径始终走上方构造器的 yml 默认值）。
+     *  只给本地 ChatClient 时包成"纯本地"网关，被测行为与改造前一致；
+     *  测试默认不限每小时次数、不要求远程，避免既有用例被新闸门影响。 */
     DiagnosisService(ChatClient deepModel, SnapshotCollector snapshotCollector,
                      OpsAlertReporter reporter, AuditLogger audit, MetricsService metricsService,
                      Duration workerTimeout, int queueCapacity, long dedupWindowMinutes,
                      int maxFinishedTasks, Duration zombieGrace) {
-        this.deepModel = deepModel;
+        this(DeepChatGateway.localOnly(deepModel, "local"), snapshotCollector, reporter, audit,
+                metricsService, workerTimeout, queueCapacity, dedupWindowMinutes,
+                maxFinishedTasks, zombieGrace, 0, false);
+    }
+
+    /** 测试入口：可显式控制每小时上限与"严格远程模式（禁止回落本地）"开关。 */
+    DiagnosisService(DeepChatGateway deepChat, SnapshotCollector snapshotCollector,
+                     OpsAlertReporter reporter, AuditLogger audit, MetricsService metricsService,
+                     Duration workerTimeout, int queueCapacity, long dedupWindowMinutes,
+                     int maxFinishedTasks, Duration zombieGrace,
+                     int maxAutoPerFingerprintPerHour, boolean autoRequiresRemote) {
+        this.deepChat = deepChat;
         this.snapshotCollector = snapshotCollector;
         this.reporter = reporter;
         this.audit = audit;
@@ -155,7 +199,52 @@ public class DiagnosisService {
         this.dedupWindowMinutes = dedupWindowMinutes;
         this.maxFinishedTasks = maxFinishedTasks;
         this.zombieGrace = zombieGrace;
+        this.maxAutoPerFingerprintPerHour = maxAutoPerFingerprintPerHour;
+        this.autoRequiresRemote = autoRequiresRemote;
         this.pendingTaskIds = new ArrayBlockingQueue<>(queueCapacity);
+    }
+
+    @Autowired(required = false)
+    void setPersistence(AiopsStatePersistence persistence) {
+        this.persistence = persistence;
+        restore(persistence.loadDiagnosisTasks());
+    }
+
+    private void restore(List<DiagnosisTask> stored) {
+        if (stored.isEmpty()) {
+            return;
+        }
+        List<DiagnosisTask> ordered = stored.stream()
+                .sorted(Comparator.comparing(DiagnosisTask::createdAt,
+                        Comparator.nullsFirst(Comparator.naturalOrder())))
+                .toList();
+        for (DiagnosisTask saved : ordered) {
+            DiagnosisTask restored = saved;
+            if (saved.status() == DiagnosisTask.Status.RUNNING) {
+                restored = new DiagnosisTask(saved.taskId(), saved.trigger(), saved.fingerprint(),
+                        saved.snapshot(), saved.note(), DiagnosisTask.Status.FAILED, null,
+                        "instance_restarted", saved.createdAt(), saved.startedAt(), Instant.now(), null);
+            }
+            tasks.put(restored.taskId(), restored);
+            if (restored.status() == DiagnosisTask.Status.PENDING
+                    && !pendingTaskIds.offer(restored.taskId())) {
+                tasks.put(restored.taskId(), new DiagnosisTask(restored.taskId(), restored.trigger(),
+                        restored.fingerprint(), restored.snapshot(), restored.note(),
+                        DiagnosisTask.Status.FAILED, null, "restore_queue_full",
+                        restored.createdAt(), restored.startedAt(), Instant.now(), null));
+            }
+        }
+        pruneFinished();
+        persist();
+        log.info("[DiagnosisService] 已从持久化快照恢复 {} 个诊断任务（PENDING 已重新入队，RUNNING 标记为 instance_restarted）",
+                ordered.size());
+    }
+
+    private void persist() {
+        AiopsStatePersistence p = persistence;
+        if (p != null) {
+            p.saveDiagnosisTasks(List.copyOf(tasks.values()));
+        }
     }
 
     @PostConstruct
@@ -221,6 +310,24 @@ public class DiagnosisService {
                     + "trigger={} fp={}；不调用 r1，等待指标恢复", trigger, fingerprint);
             return null;
         }
+        // ZERO_QPS 是空闲/低流量的常态，不是值得唤醒 r1 的故障信号。即使未来新增了
+        // 别的升级入口，也必须在这一层被拦住，避免"零流量→深度诊断→更零流量"自激。
+        if (fingerprint != null && fingerprint.endsWith(";ZERO_QPS;")) {
+            metricsService.recordDiagnosisSuppressed(trigger, "zero_qps_no_auto_diagnosis");
+            audit.deepDiagnosisSuppressed(trigger, fingerprint, "zero_qps_no_auto_diagnosis");
+            log.info("[DiagnosisService] ZERO_QPS 自动深度诊断已抑制（trigger={} fp={}）；"
+                    + "如确需分析请人工 POST /api/diagnosis", trigger, fingerprint);
+            return null;
+        }
+        // 可选严格模式（auto-requires-remote=true）：未配置远程模型时拒绝自动升级，避免巡检链路唤醒 r1。
+        // 默认 false 时自动升级与手动诊断一样遵循完整降级链：远程全部失败后回落本地 deepseek-r1:8b。
+        if (autoRequiresRemote && !deepChat.remoteActive()) {
+            metricsService.recordDiagnosisSuppressed(trigger, "remote_model_required");
+            audit.deepDiagnosisSuppressed(trigger, fingerprint, "remote_model_required");
+            log.warn("[DiagnosisService] 自动深度诊断被抑制：严格远程模式已开启且未配置远程模型"
+                    + "（trigger={} fp={}）", trigger, fingerprint);
+            return null;
+        }
         return enqueue(trigger, fingerprint, snapshot, note, true);
     }
 
@@ -229,10 +336,32 @@ public class DiagnosisService {
         return tasks.get(taskId);
     }
 
+    /**
+     * 最近诊断任务列表（手动 + 自动升级），按创建时间倒序；刷新页面/多端查看时一次拉取。
+     *
+     * @param requestedLimit 期望条数，收敛到 1..100，避免无界查询
+     */
+    public List<DiagnosisTask> recentTasks(int requestedLimit) {
+        int limit = Math.max(1, Math.min(100, requestedLimit));
+        return tasks.values().stream()
+                .sorted(Comparator.comparing(DiagnosisTask::createdAt,
+                        Comparator.nullsLast(Comparator.reverseOrder()))
+                        .thenComparing(DiagnosisTask::taskId, Comparator.nullsLast(Comparator.naturalOrder())))
+                .limit(limit)
+                .toList();
+    }
+
     private DiagnosisTask enqueue(String trigger, String fingerprint, Map<String, Object> snapshot,
                                   String note, boolean dedup) {
         // 提交频率低（巡检每分钟一轮），synchronized 保证"防抖检查 + 入队"原子
         synchronized (this) {
+            if (dedup && isAutoHourlyLimited(fingerprint)) {
+                metricsService.recordDiagnosisRejected(trigger, "hourly_cap");
+                audit.deepDiagnosisRejected(trigger, fingerprint, "hourly_cap");
+                log.warn("[DiagnosisService] 自动深度诊断被每小时上限拒绝：fingerprint={} 上限={}/小时",
+                        fingerprint, maxAutoPerFingerprintPerHour);
+                return null;
+            }
             if (dedup && isDeduplicated(fingerprint)) {
                 metricsService.recordDiagnosisRejected(trigger, "dedup_window_or_inflight");
                 audit.deepDiagnosisRejected(trigger, fingerprint, "dedup_window_or_inflight");
@@ -261,9 +390,11 @@ public class DiagnosisService {
                 return null;
             }
             if (dedup) {
+                recordAutoSubmission(fingerprint);
                 lastEscalatedAt.put(fingerprint, Instant.now());
             }
             pruneFinished();
+            persist();
             audit.deepDiagnosisSubmitted(taskId, trigger, fingerprint);
             log.info("[DiagnosisService] 深度诊断任务已入队 taskId={} trigger={} fp={}", taskId, trigger, fingerprint);
             return task;
@@ -274,7 +405,7 @@ public class DiagnosisService {
      * 是否有待执行或执行中的深度诊断任务（或僵尸调用仍可能占用 Ollama 的宽限期内）。
      * <p>
      * 供慢通道让路：单 Ollama（CPU 推理且 NUM_PARALLEL=1）下，qwen3 巡检与 r1 深度推理并发会
-     * 互相拖慢——实测 r1 被拖到 15 分钟硬超时，巡检也每轮 45 秒超时。巡检侧据此跳过本轮 LLM。
+     * 互相拖慢——实测 r1 被拖到 15 分钟硬超时，巡检也曾超时。巡检侧据此跳过本轮 LLM。
      * <p>
      * 无 PENDING/RUNNING 任务不等于 Ollama 空闲：刚被硬超时放弃的调用（僵尸）仍占着
      * 串行推理通道（见 {@link #zombieGrace}），宽限期内继续让路——否则一次 r1 超时后的
@@ -286,6 +417,54 @@ public class DiagnosisService {
             return true;
         }
         return Duration.between(lastTaskTimeoutAt, Instant.now()).compareTo(zombieGrace) < 0;
+    }
+
+    /** 诊断队列/worker 运行态摘要：供 /api/health/check 观测队列积压、运行中任务与僵尸宽限。 */
+    public Map<String, Object> runtimeStats() {
+        long pending = tasks.values().stream()
+                .filter(t -> t.status() == DiagnosisTask.Status.PENDING).count();
+        long running = tasks.values().stream()
+                .filter(t -> t.status() == DiagnosisTask.Status.RUNNING).count();
+        boolean zombieGraceActive = Duration.between(lastTaskTimeoutAt, Instant.now())
+                .compareTo(zombieGrace) < 0;
+        Map<String, Object> info = new LinkedHashMap<>();
+        info.put("queueCapacity", queueCapacity);
+        info.put("queued", pendingTaskIds.size());
+        info.put("pending", pending);
+        info.put("running", running);
+        info.put("inflight", hasInflightTask());
+        info.put("zombieGraceActive", zombieGraceActive);
+        info.put("lastTimeoutAt", lastTaskTimeoutAt.equals(Instant.EPOCH)
+                ? null : lastTaskTimeoutAt.toString());
+        return info;
+    }
+
+    private boolean isAutoHourlyLimited(String fingerprint) {
+        if (maxAutoPerFingerprintPerHour <= 0) {
+            return false;
+        }
+        Deque<Instant> times = autoSubmissionTimes.get(fingerprint);
+        if (times == null) {
+            return false;
+        }
+        Instant cutoff = Instant.now().minus(Duration.ofHours(1));
+        synchronized (times) {
+            while (!times.isEmpty() && times.peekFirst().isBefore(cutoff)) {
+                times.pollFirst();
+            }
+            return times.size() >= maxAutoPerFingerprintPerHour;
+        }
+    }
+
+    private void recordAutoSubmission(String fingerprint) {
+        if (maxAutoPerFingerprintPerHour <= 0) {
+            return;
+        }
+        Deque<Instant> times = autoSubmissionTimes.computeIfAbsent(
+                fingerprint, ignored -> new ArrayDeque<>());
+        synchronized (times) {
+            times.addLast(Instant.now());
+        }
     }
 
     private boolean isDeduplicated(String fingerprint) {
@@ -316,6 +495,16 @@ public class DiagnosisService {
         }
         lastEscalatedAt.entrySet().removeIf(e ->
                 Duration.between(e.getValue(), Instant.now()).toMinutes() >= dedupWindowMinutes);
+        Instant hourlyCutoff = Instant.now().minus(Duration.ofHours(1));
+        autoSubmissionTimes.entrySet().removeIf(e -> {
+            Deque<Instant> times = e.getValue();
+            synchronized (times) {
+                while (!times.isEmpty() && times.peekFirst().isBefore(hourlyCutoff)) {
+                    times.pollFirst();
+                }
+                return times.isEmpty();
+            }
+        });
     }
 
     private void workerLoop() {
@@ -342,6 +531,7 @@ public class DiagnosisService {
                 DiagnosisTask current = tasks.get(taskId);
                 if (current != null && current.finishedAt() == null) {
                     tasks.put(taskId, current.withFailure("worker_error: " + t));
+                    persist();
                 }
             }
         }
@@ -357,8 +547,16 @@ public class DiagnosisService {
         long start = System.currentTimeMillis();
         String report = null;
         String failureReason = null;
+        String usedModel = null;
+        String prompt = buildDeepPrompt(task);
         try {
-            report = callDeepModelWithTimeout(buildDeepPrompt(task));
+            // 默认走完整降级链：远程 glm-4.7-flash → glm-4-flash-250414 → 本地 deepseek-r1:8b。
+            // 仅当显式开启严格远程模式（auto-requires-remote=true）时，自动升级才禁止回落本地 r1。
+            boolean allowLocalFallback = !autoRequiresRemote
+                    || DiagnosisTask.Trigger.MANUAL.equals(task.trigger());
+            DeepChatGateway.CallResult<String> call = callDeepModelWithTimeout(prompt, allowLocalFallback);
+            report = call.value();
+            usedModel = call.backend().model();
         } catch (Exception e) {
             failureReason = e.getClass().getSimpleName() + ": " + e.getMessage();
             log.warn("[DiagnosisService] 深度诊断失败 taskId={} reason={}", taskId, failureReason, e);
@@ -366,12 +564,17 @@ public class DiagnosisService {
         long elapsed = System.currentTimeMillis() - start;
         // 终态先落账，且只取决于推理结果本身：审计/指标/报告等簿记异常不允许把一份
         // 耗时数分钟的成功报告改写成 FAILED（2026-11-14 审查修复）
-        task = failureReason == null ? task.withSuccess(report) : task.withFailure(failureReason);
+        task = failureReason == null ? task.withSuccess(report, usedModel) : task.withFailure(failureReason);
         tasks.put(taskId, task);
+        persist();
         String result = failureReason == null ? "succeeded" : "failed";
         try {
             audit.deepDiagnosisFinished(taskId, task.trigger(), task.fingerprint(), result, elapsed);
             metricsService.recordDiagnosis(task.trigger(), result, elapsed);
+            if (usedModel != null) {
+                metricsService.recordAIRequest(usedModel, "diagnosis", elapsed);
+                metricsService.recordTokenEstimate("diagnosis", prompt, report);
+            }
             reporter.logDeepReport(task, elapsed);
         } catch (RuntimeException e) {
             // 任务已终态，簿记失败只损失一条审计/指标/控制台输出，不影响任务结果与 worker 存活
@@ -383,13 +586,14 @@ public class DiagnosisService {
      * r1 调用 + 硬超时（跑在专用虚拟线程执行器上，不占公共 ForkJoinPool；超时后 Ollama 侧推理仍会自行结束）。
      * 所有失败统一转非受检异常，由 {@link #process} 的 catch 收敛为 FAILED 终态。
      */
-    private String callDeepModelWithTimeout(String prompt) {
-        CompletableFuture<String> future = CompletableFuture.supplyAsync(() ->
-                deepModel.prompt()
-                        .options(OllamaChatOptions.builder().enableThinking())
-                        .user(prompt)
-                        .call()
-                        .content(), llmCalls);
+    private DeepChatGateway.CallResult<String> callDeepModelWithTimeout(String prompt, boolean allowLocalFallback) {
+        Function<DeepChatGateway.Backend, String> invoke = backend -> backend.client().prompt()
+                .options(backend.thinkingOptions())
+                .user(prompt)
+                .call()
+                .content();
+        CompletableFuture<DeepChatGateway.CallResult<String>> future = CompletableFuture.supplyAsync(() ->
+                allowLocalFallback ? deepChat.callWithBackend(invoke) : deepChat.callRemoteOnlyWithBackend(invoke), llmCalls);
         try {
             return future.get(workerTimeout.toMillis(), TimeUnit.MILLISECONDS);
         } catch (TimeoutException te) {

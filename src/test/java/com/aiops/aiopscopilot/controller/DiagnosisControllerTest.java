@@ -1,5 +1,7 @@
 package com.aiops.aiopscopilot.controller;
 
+import java.util.List;
+
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -86,6 +88,33 @@ class DiagnosisControllerTest {
         assertFalse(result.isSuccess());
         assertEquals(503, result.getCode());
         assertNull(result.getData());
+    }
+
+    @Test
+    void recentMapsTasksInServiceOrder() {
+        when(service.recentTasks(30)).thenReturn(List.of(
+                task("new", DiagnosisTask.Status.SUCCEEDED),
+                task("old", DiagnosisTask.Status.PENDING)));
+
+        Result<List<DiagnosisController.TaskView>> result = controller.recent(30);
+
+        assertTrue(result.isSuccess());
+        assertEquals(List.of("new", "old"),
+                result.getData().stream().map(DiagnosisController.TaskView::taskId).toList());
+        assertEquals("SUCCEEDED", result.getData().get(0).status());
+        assertEquals("# 报告", result.getData().get(0).report());
+        assertEquals("PENDING", result.getData().get(1).status());
+    }
+
+    @Test
+    void recentPassesRequestedLimitAndAllowsEmptyList() {
+        when(service.recentTasks(5)).thenReturn(List.of());
+
+        Result<List<DiagnosisController.TaskView>> result = controller.recent(5);
+
+        assertTrue(result.isSuccess());
+        assertTrue(result.getData().isEmpty());
+        verify(service).recentTasks(5);
     }
 
     @Test

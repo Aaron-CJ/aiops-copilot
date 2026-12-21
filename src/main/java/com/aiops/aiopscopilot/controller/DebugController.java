@@ -2,10 +2,12 @@ package com.aiops.aiopscopilot.controller;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.slf4j.Logger;
@@ -31,6 +33,8 @@ import org.springframework.web.bind.annotation.RestController;
  *   <li>{@code /api/debug/slow-request} — 请求内 sleep 模拟慢接口/外部依赖卡死</li>
  *   <li>{@code /api/debug/cpu-spike} — 秒级 CPU 毛刺，验证瞬时尖峰抑制</li>
  *   <li>{@code /api/debug/reset} — 释放可代码恢复的注入（死锁除外）</li>
+ *   <li>{@code /api/debug/vthread} — 运行时自检：确认 Tomcat 请求线程已切换为虚拟线程
+ *       （原 /api/test 无门控常驻生产，2026-12-01 审查后并入本类的双层门控体系）</li>
  * </ul>
  * <p>
  * 评估定位：本组接口验证的是"自动发现 → 自动诊断 → 给处置建议"链路，
@@ -84,6 +88,9 @@ public class DebugController {
 
     /** CPU 毛刺代数：每次新注入或 reset 递增，使上一批自旋线程感知代数变化后退出 */
     private static final AtomicLong cpuSpikeGeneration = new AtomicLong();
+
+    /** 仍在自旋的虚拟线程数：测试与 /vthread 自检用它确认 reset/重复注入真的让线程退出 */
+    private static final AtomicInteger activeCpuSpikeThreads = new AtomicInteger();
 
     /**
      * GET /api/debug/deadlock/a：业务接口形态 A——以 LOCK_A → LOCK_B 顺序加锁（锁竞争在平台 worker 上执行）。
@@ -148,7 +155,7 @@ public class DebugController {
      * GET /api/debug/memory-leak?mb=100：分配并保留 N MB 堆内存（模拟内存泄漏）。
      * <p>
      * 可重复调用逐步加压。预期信号链：heapUsage 与 Old 区持续上涨 →
-     * gcCountLast5m 上升 → 堆超过 0.95 后巡检报 critical（含代码级兜底）。
+     * gcCountLast5m 上升 → 堆超过 0.95 后巡检报 critical（含规则判定兜底）。
      * 用 /api/debug/memory-leak/release 释放后，连续 3 轮 normal 自动 RESOLVED，
      * 无需重启即可完整观察事件生命周期。
      *
@@ -228,8 +235,13 @@ public class DebugController {
             Thread.ofVirtual().name("cpu-spike-" + i).start(() -> {
                 // 纯自旋占满 ForkJoinPool 载体线程，推高 process_cpu_usage。
                 // onSpinWait 只向 CPU/JVM 提示"忙等"，不 yield、不 sleep、不阻塞，自旋强度不变
-                while (cpuSpikeGeneration.get() == generation && System.nanoTime() < deadline) {
-                    Thread.onSpinWait();
+                activeCpuSpikeThreads.incrementAndGet();
+                try {
+                    while (cpuSpikeGeneration.get() == generation && System.nanoTime() < deadline) {
+                        Thread.onSpinWait();
+                    }
+                } finally {
+                    activeCpuSpikeThreads.decrementAndGet();
                 }
             });
         }
@@ -251,5 +263,23 @@ public class DebugController {
         }
         return "已停止 CPU 毛刺、释放 " + freedMb + "MB 模拟泄漏内存。"
                 + "死锁线程不可恢复，注入过死锁需重启应用。";
+    }
+
+    /**
+     * GET /api/debug/vthread：运行时自检——配合 spring.threads.virtual.enabled=true 使用，
+     * 根据 isVirtual 字段确认 Tomcat 请求线程是否已切换为虚拟线程。
+     */
+    @GetMapping("/vthread")
+    public Map<String, Object> virtualThreadCheck() {
+        Thread current = Thread.currentThread();
+        return Map.of(
+                "threadName", current.getName(),
+                "isVirtual", current.isVirtual(),
+                "cpuSpikeThreads", activeCpuSpikeThreads.get());
+    }
+
+    /** 当前仍在自旋的毛刺线程数（测试用；正常应在 reset 后很快归零） */
+    int activeCpuSpikeThreads() {
+        return activeCpuSpikeThreads.get();
     }
 }

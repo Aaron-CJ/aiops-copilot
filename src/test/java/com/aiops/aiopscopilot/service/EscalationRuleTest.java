@@ -168,4 +168,25 @@ class EscalationRuleTest {
         assertNull(OpsScheduler.chooseEscalationTrigger(inc, "medium", Instant.now()));
         assertNull(OpsScheduler.chooseEscalationTrigger(inc, "HIGH", Instant.now()));
     }
+
+    // ==================== ZERO_QPS 永不自动升级 ====================
+
+    /**
+     * 只剩 QPS=0 的指纹（无论 NEW/ACTIVE、confidence 高低）不得自动升级深度诊断：
+     * 空闲/低流量是开发环境常态，r1 的 CPU 推理会压低 QPS、拖慢巡检，形成自激循环。
+     */
+    @Test
+    void zeroQpsFingerprintNeverAutoEscalates() {
+        Instant now = Instant.now();
+        Incident fresh = new Incident("WARNING|APP=aiops-copilot;ZERO_QPS;", IncidentStatus.NEW,
+                now, now, 0, "warning", "低流量", "空闲", "观察");
+        assertNull(OpsScheduler.chooseEscalationTrigger(fresh, "high", now));
+        assertNull(OpsScheduler.chooseEscalationTrigger(fresh, "low", now));
+
+        Instant old = now.minus(30, ChronoUnit.MINUTES);
+        Incident active = new Incident("CRITICAL|APP=aiops-copilot;ZERO_QPS;", IncidentStatus.ACTIVE,
+                old, old, 5, "critical", "假死", "QPS=0", "建议重启应用");
+        assertNull(OpsScheduler.chooseEscalationTrigger(active, "high", now),
+                "ZERO_QPS 指纹即使命中 critical_write/persistent 也必须拦住");
+    }
 }

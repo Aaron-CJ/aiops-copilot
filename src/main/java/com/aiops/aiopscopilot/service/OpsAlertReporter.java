@@ -27,8 +27,7 @@ import com.aiops.aiopscopilot.service.diagnosis.DiagnosisTask;
  * 所有决策点同时写入审计日志（{@link AuditLogger}），落盘到 logs/aiops-audit.log，
  * 容器重启不丢证据。
  * <p>
- * 后续替换为钉钉/飞书 Webhook 时，只需修改各方法体内的输出实现，
- * 调用方（{@link OpsScheduler}）无需改动。
+ * 告警输出边界：只写本地日志与审计日志，不接入任何外部推送渠道。
  */
 @Component
 public class OpsAlertReporter {
@@ -111,10 +110,10 @@ public class OpsAlertReporter {
      * 巡检正常时输出 INFO 级一行摘要（多目标：逐目标压缩列出关键指标）。
      * 设计原则：正常情况应该静默，运维同学不该被无意义日志打扰。
      *
-     * @param degraded true 表示本轮未走 AI（LLM 不可用或深度诊断运行时主动让路）的硬阈值判定，
+     * @param degraded true 表示本轮未走 AI（LLM 不可用，或深度诊断运行 / 交互对话占用时主动让路）的硬阈值判定，
      *                 控制台必须与 AI 正常判定区分，否则运维会误以为巡检仍在 AI 路径正常执行；
      *                 文案刻意不写"LLM 不可用"——让路轮 Ollama 是健康的，具体原因看审计的
-     *                 DEGRADED 行（reason=llm_timeout / llm_error / diagnosis_running）
+     *                 DEGRADED 行（reason=llm_timeout / llm_error / diagnosis_running / interactive_active）
      */
     public void logNormal(Map<String, Object> metricsSnapshot, boolean degraded) {
         log.info("[OpsScheduler] 巡检完成: {} | {}",
@@ -155,8 +154,8 @@ public class OpsAlertReporter {
      * 深度诊断报告（DiagnosisService worker 完成一个任务时调用）。
      * <p>
      * INFO 级——深度报告是对已有故障的补充分析，不是新告警，事件本身的首次发现已由
-     * {@link #report} 以 ERROR 报过；FAILED 时降为 WARN。
-     * 后续接飞书/钉钉时，push 动作从这里接出。
+     * {@link #report} 以 ERROR 报过；FAILED 时降为 WARN。结果仅落日志与持久化任务记录，
+     * 由控制台诊断历史查询展示。
      */
     public void logDeepReport(DiagnosisTask task, long elapsedMs) {
         boolean success = task.status() == DiagnosisTask.Status.SUCCEEDED;

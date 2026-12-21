@@ -17,6 +17,7 @@ import java.util.Map;
  * @param createdAt   入队时间
  * @param startedAt   worker 开始处理时间
  * @param finishedAt  终态时间
+ * @param model       实际产出报告的模型名（远程主/降级远程/本地兜底，失败时可空）
  */
 public record DiagnosisTask(
         String taskId,
@@ -29,7 +30,8 @@ public record DiagnosisTask(
         String error,
         Instant createdAt,
         Instant startedAt,
-        Instant finishedAt) {
+        Instant finishedAt,
+        String model) {
 
     /** PENDING → RUNNING → SUCCEEDED / FAILED */
     public enum Status { PENDING, RUNNING, SUCCEEDED, FAILED }
@@ -54,21 +56,25 @@ public record DiagnosisTask(
     static DiagnosisTask pending(String taskId, String trigger, String fingerprint,
                                  Map<String, Object> snapshot, String note) {
         return new DiagnosisTask(taskId, trigger, fingerprint, snapshot, note,
-                Status.PENDING, null, null, Instant.now(), null, null);
+                Status.PENDING, null, null, Instant.now(), null, null, null);
     }
 
     DiagnosisTask withRunning() {
         return new DiagnosisTask(taskId, trigger, fingerprint, snapshot, note,
-                Status.RUNNING, null, null, createdAt, Instant.now(), null);
+                Status.RUNNING, null, null, createdAt, Instant.now(), null, null);
     }
 
     DiagnosisTask withSuccess(String report) {
+        return withSuccess(report, null);
+    }
+
+    DiagnosisTask withSuccess(String report, String model) {
         return new DiagnosisTask(taskId, trigger, fingerprint, snapshot, note,
-                Status.SUCCEEDED, report, null, createdAt, startedAt, Instant.now());
+                Status.SUCCEEDED, report, null, createdAt, startedAt, Instant.now(), model);
     }
 
     DiagnosisTask withFailure(String error) {
         return new DiagnosisTask(taskId, trigger, fingerprint, snapshot, note,
-                Status.FAILED, null, error, createdAt, startedAt, Instant.now());
+                Status.FAILED, null, error, createdAt, startedAt, Instant.now(), null);
     }
 }

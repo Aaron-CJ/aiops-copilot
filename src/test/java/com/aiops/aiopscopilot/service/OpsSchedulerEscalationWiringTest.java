@@ -11,6 +11,7 @@ import org.mockito.ArgumentCaptor;
 import com.aiops.aiopscopilot.common.audit.AuditLogger;
 import com.aiops.aiopscopilot.service.diagnosis.DiagnosisService;
 import com.aiops.aiopscopilot.service.diagnosis.DiagnosisTask;
+import com.aiops.aiopscopilot.service.chat.InteractiveTraffic;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
@@ -63,7 +64,7 @@ class OpsSchedulerEscalationWiringTest {
         metricsService = mock(MetricsService.class);
         AuditLogger audit = new AuditLogger();
         scheduler = new OpsScheduler(null, null, reporter, metricsService,
-                new IncidentStore(), audit, diagnosisService, 45);
+                new IncidentStore(), audit, diagnosisService, 45, new InteractiveTraffic(0));
         handleMethod = OpsScheduler.class.getDeclaredMethod(
                 "handleInspectionResult", String.class, Map.class, long.class);
         handleMethod.setAccessible(true);
@@ -218,8 +219,10 @@ class OpsSchedulerEscalationWiringTest {
      */
     @Test
     void qpsQueryFailureBreaksConsecutiveZeroQpsChain() {
-        // 1. 基线：观测到真实流量（qps>0 同时建立 observedTraffic 门控）
-        handle(json("normal", "high", "各项指标正常", "N/A", "N/A"), TRAFFIC_BLOCK);
+        // 1. 基线：连续 3 轮真实流量才建立假死判定基线（单次访问不武装）
+        for (int i = 0; i < OpsScheduler.ZERO_QPS_TRAFFIC_CONFIRM_ROUNDS; i++) {
+            handle(json("normal", "high", "各项指标正常", "N/A", "N/A"), TRAFFIC_BLOCK);
+        }
         // 2. 降级轮 QPS=0：计数 1 → warning 待确认
         handleDegraded(ZERO_QPS_BLOCK);
         // 3. AI 轮指标拉取失败（qps=-1 哨兵）：修复后必须打断连续计数
@@ -241,7 +244,7 @@ class OpsSchedulerEscalationWiringTest {
     @Test
     void degradedCriticalWithWriteSuggestionNeverEscalates() {
         routeDegraded(new OpsScheduler.TargetJudgment(SELF, "critical", "medium",
-                "阈值兜底：存在 BLOCKED 线程", "代码级兜底：疑似死锁",
+                "规则判定：检测到阻塞线程", "规则判定：疑似死锁",
                 "Ollama 不可用，建议人工介入或重启 Ollama 服务"));
 
         verify(diagnosisService, never()).submitEscalated(anyString(), anyString(), any(), any());

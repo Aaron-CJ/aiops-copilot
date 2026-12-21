@@ -10,6 +10,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 import com.aiops.aiopscopilot.common.audit.AuditLogger;
+import com.aiops.aiopscopilot.service.chat.InteractiveTraffic;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -32,7 +33,8 @@ class OpsSchedulerInspectionPromptTest {
         buildInspectionPrompt = OpsScheduler.class.getDeclaredMethod(
                 "buildInspectionPrompt", Map.class);
         buildInspectionPrompt.setAccessible(true);
-        scheduler = new OpsScheduler(null, null, null, null, null, new AuditLogger(), null, 45);
+        scheduler = new OpsScheduler(null, null, null, null, null, new AuditLogger(), null, 45,
+                new InteractiveTraffic(0));
     }
 
     private static String promptFor(Map<String, Object> snapshot) {

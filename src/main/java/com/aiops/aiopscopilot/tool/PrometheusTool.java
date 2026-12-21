@@ -119,8 +119,12 @@ public class PrometheusTool {
         // max by (id)：按代跨副本取最大，输出序列仅剩 id 标签——多副本下同 id 多序列
         // 在 queryHeapMemoryByGen 的 Map 里会互相覆盖（后写胜出 = 随机副本），聚合后消除
         m.put("heapMemoryByGen", "max by (id) (jvm_memory_used_bytes{area=\"heap\",application=\"" + app + "\"})");
+        // 排除长连接 SSE（会话流/资产流）与其断连后的错误分发：它们保持打开数分钟直到关页，
+        // 会把 duration max 推成 105s/1830s 级"慢请求"（AssetStream 断连后的 /error 错误分发
+        // 甚至继承整条 SSE 连接时长，实测出现 9045s），导致误报 SLOW_REQ；慢接口只看普通请求
         m.put("maxRequestSeconds",
-                "max(max_over_time(http_server_requests_seconds_max{application=\"" + app + "\"}[2m]))");
+                "max(max_over_time(http_server_requests_seconds_max{application=\"" + app
+                        + "\",uri!~\"/api/chat/conversations/[^/]+/stream|/api/chat/assets/stream|/error\"}[2m]))");
         m.put("blockedThreads", "max(jvm_threads_states_threads{state=\"blocked\",application=\"" + app + "\"})");
         m.put("gcCountLast5m", "sum(increase(jvm_gc_pause_seconds_count{application=\"" + app + "\"}[5m]))");
         return Collections.unmodifiableMap(m);
@@ -231,7 +235,7 @@ public class PrometheusTool {
      * <b>查询并行（2026-11-13 优化）</b>：一个目标的 8 条 PromQL 彼此无依赖，此前串行执行
      * 意味着最坏耗时 = 8 × (连接 2s + 读取 5s) ≈ 56s（黑洞地址实测 40s）——采集阶段就吃掉了
      * 整个 60s 巡检周期，LLM 调用被挤到周期之外。改为并行后墙钟 = 最慢的一条查询
-     * （≈5-7s），采集阶段回到巡检预算内，LLM 的 45s 预算不再被前置开销挤占。
+     * （≈5-7s），采集阶段回到巡检预算内，LLM 的超时预算不再被前置开销挤占。
      * <p>
      * 并行度：每目标 ≤8 条（虚拟线程，一条查询一个）；多目标时各目标本就在
      * {@link com.aiops.aiopscopilot.service.SnapshotCollector} 里并行采集，

@@ -1,5 +1,7 @@
 package com.aiops.aiopscopilot.controller;
 
+import java.util.function.BooleanSupplier;
+
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -22,14 +24,28 @@ class DebugControllerTest {
     void cpuSpikeClampsSecondsAndResetStopsSpinningThreads() throws InterruptedException {
         DebugController controller = new DebugController();
         String reply = controller.cpuSpike(999, 1);
-        try {
-            assertTrue(reply.contains("已启动 1 个自旋线程"), reply);
-            assertTrue(reply.contains("持续 60 秒"), "seconds 超上限应钳到 60: " + reply);
-            // 给虚拟线程一点时间进入 while 自旋，确保循环体被执行到（不依赖具体调度结果）
-            Thread.sleep(50);
-        } finally {
-            String reset = controller.resetInjections();
-            assertTrue(reset.contains("已停止 CPU 毛刺"), reset);
+        assertTrue(reply.contains("已启动 1 个自旋线程"), reply);
+        assertTrue(reply.contains("持续 60 秒"), "seconds 超上限应钳到 60: " + reply);
+
+        // 先确认线程真的进入自旋（否则 reset 时它还没启动，"归零"毫无意义）
+        assertTrue(await(() -> controller.activeCpuSpikeThreads() == 1, 2000),
+                "自旋线程必须在 2s 内启动");
+
+        String reset = controller.resetInjections();
+        assertTrue(reset.contains("已停止 CPU 毛刺"), reset);
+        // reset 后必须观测到代数切换真的让线程退出，而不是只改了一个返回值
+        assertTrue(await(() -> controller.activeCpuSpikeThreads() == 0, 2000),
+                "reset 后自旋线程必须在 2s 内退出");
+    }
+
+    private static boolean await(BooleanSupplier condition, long timeoutMillis) throws InterruptedException {
+        long deadline = System.nanoTime() + timeoutMillis * 1_000_000L;
+        while (System.nanoTime() < deadline) {
+            if (condition.getAsBoolean()) {
+                return true;
+            }
+            Thread.sleep(20);
         }
+        return condition.getAsBoolean();
     }
 }

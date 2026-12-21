@@ -4,6 +4,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -19,6 +20,7 @@ import java.util.concurrent.TimeoutException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.chat.client.ChatClient;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -26,6 +28,8 @@ import org.springframework.stereotype.Component;
 
 import com.aiops.aiopscopilot.common.audit.AuditLogger;
 import com.aiops.aiopscopilot.service.IncidentStore.Incident;
+import com.aiops.aiopscopilot.service.chat.DeepChatGateway;
+import com.aiops.aiopscopilot.service.chat.InteractiveTraffic;
 import com.aiops.aiopscopilot.service.diagnosis.DiagnosisService;
 import com.aiops.aiopscopilot.service.diagnosis.DiagnosisTask;
 
@@ -40,7 +44,8 @@ import tools.jackson.databind.ObjectMapper;
  * <ol>
  *   <li>主动巡检（{@link Scheduled}）：每分钟对目标列表（self 永远在列，可配多个业务应用）
  *       并行拉取核心指标</li>
- *   <li>智能判断（qwen3:8b，关闭思考链）：把多目标指标快照塞 Prompt，让模型对每个目标
+ *   <li>智能判断（默认远程 glm-4.7-flash → glm-4-flash-250414，本地 qwen3:8b 关闭思考链兜底）：
+ *       把多目标指标快照塞 Prompt，让模型对每个目标
  *       逐一判断是否异常 + 给出根因，输出按目标分组的严格 JSON（Prompt 约定结构，
  *       不做 JSON Schema 约束解码）</li>
  *   <li>分级响应：normal → INFO 静默；warning/critical → 结构化告警报告（按目标路由状态机）</li>
@@ -54,11 +59,11 @@ import tools.jackson.databind.ObjectMapper;
  * 与 Alertmanager 的本质差异：阈值只能回答"超没超"，这里输出的是
  * "AI 理解业务语义 + 根因分析 + 处置建议"。
  * <p>
- * 为什么巡检用 qwen3:8b（关闭思考链）而不是 deepseek-r1：
+ * 为什么快通道不用 deepseek-r1（本地兜底仍是 qwen3:8b 关闭思考链，远程优先走 glm 免费模型）：
  * 巡检每分钟跑一次，单次延迟必须远小于 60 秒。deepseek-r1:8b 在 CPU 上推理 + 长思考链
  * 单次实测耗时 1.7-6.6 分钟，远超 60 秒预算，会导致巡检任务堆积、永远赶不上调度周期。
- * 巡检场景只需"看指标→判异常→输出 JSON"，不需要深度推理，qwen3:8b 关闭思考链后
- * 直出结论、速度快数倍且足够胜任。交互问答（/api/agent/ops）同样统一用 qwen3:8b
+ * 巡检场景只需"看指标→判异常→输出 JSON"，不需要深度推理；远程不可用时 qwen3:8b 关闭思考链
+ * 直出结论、速度快数倍且足够胜任。交互问答（/api/chat 的 OPS 模式）同样以 qwen3:8b 为本地兜底
  * （opsAgentClient）：巡检与交互共用同一模型，避免 Ollama 单模型驻留下两模型
  * 交替触发反复换载（Ollama 经验值每次约 10-30 秒，本项目未单独测）。
  * <p>
@@ -81,6 +86,10 @@ import tools.jackson.databind.ObjectMapper;
  *   <li>推理让路：深度诊断有 PENDING/RUNNING 任务时，巡检跳过 LLM 直接走
  *       阈值兜底——单 Ollama（NUM_PARALLEL=1）下 qwen3 与 r1 并发会互相拖到超时；
  *       让路不计入 LLM 失效计数</li>
+ *   <li>交互让路（{@link InteractiveTraffic}）：有人在用对话 / RAG / 运维问答等模型回话时，
+ *       巡检同样让路——巡检排在一个 15~35s 的交互生成之后，LLM 预算不变极易超时并误报
+ *       LLM_UNAVAILABLE；交互排在本轮巡检之后则用户白等最长 40s。窗口时长见该类注释；
+ *       硬阈值兜底照常值守，让路不计入 LLM 失效计数</li>
  * </ul>
  */
 @Component
@@ -90,7 +99,7 @@ public class OpsScheduler {
 
     /** LLM 调用最大等待秒数默认值：90s。
      *  稳定 system prompt 热态实测 13-27s；Ollama 卸载模型后的冷启动要重新加载
-     *  约 6s，并全量 prompt eval 约 33-51s，再加输出，45s 会误报 llm_timeout。
+     *  约 6s，并全量 prompt eval 约 33-51s，早期 45s 预算会误报 llm_timeout。
      *  90s 覆盖单目标冷启动，同时保留硬上限，避免真正僵死的调用无限等待。
      *  可经 aiops.inspection.llm-timeout-seconds 配置；多目标 / 负载更高时按目标数上调。 */
     static final long LLM_TIMEOUT_SECONDS = 90;
@@ -101,9 +110,9 @@ public class OpsScheduler {
      * 为什么必须放在 system 而不是和快照拼成一条 user prompt：Ollama 的 prompt cache
      * 按"最长公共前缀"复用。原实现把带每轮变化 queryTimestamp 的快照 JSON 放在最前面，
      * 第一处差异出现在前几十个 token，导致前缀命中为 0——实测 1360 token 全量 prompt eval
-     * 要 40.8s（约 33 token/s），再加 5s 输出，稳定超过 45s 超时线；而同样的 prompt
+     * 要 40.8s（约 33 token/s），再加 5s 输出，超过早期 45s 超时线；而同样的 prompt
      * 第二轮命中缓存后只要 5.3s。把全部规则/契约固定在 system、user 只放快照后，
-     * 实测 773 token 冷启动 26s、热态 13s，45s 预算内可稳定完成。
+     * 实测 773 token 冷启动 26s、热态 13s，在当前 90s 预算内可稳定完成。
      * <p>
      * 规则内容变化会自然失效缓存一次；指标快照每轮变化只影响尾部。
      */
@@ -124,6 +133,7 @@ public class OpsScheduler {
             - 数值按小数原样比较；heapUsage=0.013 表示 1.3%，远低于 0.90。
             - 全部在阈值内（heap≤0.90、cpu≤0.90、blocked=0、gc≤10、QPS/延迟正常）→ normal，summary 填“各项指标正常”，rootCause/suggestion 填 N/A；不得编造异常。
             - summary 与 status 一致；各目标独立判断，不跨目标推断。
+            - summary/rootCause/suggestion 面向值班人员，用直白中文：数值写成百分比或秒，不写“兜底”“降级”“语义分析失效”这类内部术语。
             """.stripIndent().strip();
 
     /** CPU 使用率告警线：超过即判 warning（巡检 Prompt 与 AI 漏报兜底共用同一口径，
@@ -161,6 +171,25 @@ public class OpsScheduler {
      *  第 1 轮只判 warning"待确认"，连续达到该轮数才升级 critical，避免合法空闲系统被每分钟误报 */
     static final int ZERO_QPS_CONFIRM_ROUNDS = 2;
 
+    /**
+     * QPS=0 假死判定的流量基线门槛：至少连续 3 轮观测到真实流量，才认为"随后跌到零"
+     * 可能是假死。单次请求（例如打开一次页面）不足以建立基线，避免用户离开后立刻误报。
+     */
+    static final int ZERO_QPS_TRAFFIC_CONFIRM_ROUNDS = 3;
+
+    /**
+     * 建立假死流量基线所需的最低 QPS：只有稳定达到该量级的业务流量（约 60 次/分钟）才视为
+     * "从有流量跌到零"。本地单用户应用打开页面、切设置产生的零星请求 QPS 不足 1，用户离开后
+     * 归零是正常空闲，不应武装假死判定（否则每次使用后都会连续误报 ZERO_QPS 事件）。
+     */
+    static final double ZERO_QPS_TRAFFIC_MIN_QPS = 1.0;
+
+    /**
+     * 流量基线有效期（分钟）：距最后一次真实流量超过该时长，QPS=0 视为正常空闲而非假死。
+     * 与 {@link #ZERO_QPS_TRAFFIC_CONFIRM_ROUNDS} 配合，避免长期空闲实例反复告警。
+     */
+    static final long ZERO_QPS_TRAFFIC_WINDOW_MINUTES = 10;
+
     /** 4.3 升级：快通道 JSON 连续解析失败达到该次数 → 升级深度诊断 */
     static final int PARSE_FAILURE_LIMIT = 2;
     /** 4.3 升级：同一事件持续达到该分钟数仍未消除 → 升级深度诊断 */
@@ -178,6 +207,8 @@ public class OpsScheduler {
     static final String LLM_UNAVAILABLE_FP = "CRITICAL|LLM_UNAVAILABLE;";
 
     private final ChatClient inspectorChatClient;
+    /** 生产路径：巡检统一走远程优先→本地兜底的网关；旧单测构造器未注入时为 null，退回 inspectorChatClient。 */
+    private DeepChatGateway inspectionGateway;
     private final SnapshotCollector snapshotCollector;
     private final OpsAlertReporter reporter;
     private final MetricsService metricsService;
@@ -185,6 +216,9 @@ public class OpsScheduler {
     private final AuditLogger audit;
     private final DiagnosisService diagnosisService;
     private final long llmTimeoutSeconds;
+    private final InteractiveTraffic interactiveTraffic;
+    /** 实时看板遥测；为 null 时跳过（单元测试沿用旧构造器，不强制装配） */
+    private final OpsDashboardService dashboardService;
     private final ObjectMapper objectMapper = new ObjectMapper();
 
     /** 每目标的连续 QPS=0 计数（键 = 目标名）：升计数在降级路径 fallbackForTarget 内维护，
@@ -196,11 +230,22 @@ public class OpsScheduler {
     /**
      * 每目标的流量基线（键 = 目标名，基线门控）。
      * <p>
-     * QPS=0 只有在"此前有流量、随后跌到零"时才是假死信号。全新启动或长期空闲的实例
-     * QPS 恒为 0，若不做基线门控，空闲环境会每分钟被误报为 critical 假死——
-     * 实测空闲演示环境即触发该误报。本标志一旦为 true 不再回退（重启才清零）。
+     * QPS=0 只有在"最近确实有持续流量、随后跌到零"时才是假死信号。全新启动、单次访问后
+     * 长期空闲的实例 QPS 恒为 0；旧实现用一次性布尔值，一旦观测到流量就永久武装，导致
+     * 空闲实例每 5 分钟升级一次 r1 深度诊断，单机 CPU 被反复打满。
+     * <p>
+     * 现在的口径：连续 {@value #ZERO_QPS_TRAFFIC_CONFIRM_ROUNDS} 轮有流量才建立基线；
+     * 距最后一次流量超过 {@value #ZERO_QPS_TRAFFIC_WINDOW_MINUTES} 分钟自动失效；
+     * 长时间零流量后再访问，必须重新累计，不能沿用上一次会话的旧基线。
      */
-    private final Map<String, Boolean> observedTraffic = new ConcurrentHashMap<>();
+    private final Map<String, TrafficBaseline> trafficBaselines = new ConcurrentHashMap<>();
+
+    /** 单目标流量基线：连续有流量轮数 + 最后一次流量时刻 + 当前零流量持续轮数 */
+    private static final class TrafficBaseline {
+        private Instant lastTrafficAt = Instant.EPOCH;
+        private int consecutiveTrafficRounds;
+        private int zeroRoundsSinceTraffic;
+    }
 
     /** 连续解析失败计数（轮级，跨目标共享）：解析成功一轮即归零；达到 PARSE_FAILURE_LIMIT 触发深度升级 */
     private int consecutiveParseFailures = 0;
@@ -216,6 +261,11 @@ public class OpsScheduler {
     private final ExecutorService llmCalls = Executors.newThreadPerTaskExecutor(
             Thread.ofVirtual().name("inspection-llm-call", 0).factory());
 
+    @Autowired(required = false)
+    void setInspectionGateway(@Qualifier("inspectionChatGateway") DeepChatGateway inspectionGateway) {
+        this.inspectionGateway = inspectionGateway;
+    }
+
     public OpsScheduler(@Qualifier("qwenChatClient") ChatClient inspectorChatClient,
                         SnapshotCollector snapshotCollector,
                         OpsAlertReporter reporter,
@@ -223,7 +273,23 @@ public class OpsScheduler {
                         IncidentStore incidentStore,
                         AuditLogger audit,
                         DiagnosisService diagnosisService,
-                        @Value("${aiops.inspection.llm-timeout-seconds:" + LLM_TIMEOUT_SECONDS + "}") long llmTimeoutSeconds) {
+                        @Value("${aiops.inspection.llm-timeout-seconds:" + LLM_TIMEOUT_SECONDS + "}") long llmTimeoutSeconds,
+                        InteractiveTraffic interactiveTraffic) {
+        this(inspectorChatClient, snapshotCollector, reporter, metricsService, incidentStore, audit,
+                diagnosisService, llmTimeoutSeconds, interactiveTraffic, null);
+    }
+
+    @Autowired
+    public OpsScheduler(@Qualifier("qwenChatClient") ChatClient inspectorChatClient,
+                        SnapshotCollector snapshotCollector,
+                        OpsAlertReporter reporter,
+                        MetricsService metricsService,
+                        IncidentStore incidentStore,
+                        AuditLogger audit,
+                        DiagnosisService diagnosisService,
+                        @Value("${aiops.inspection.llm-timeout-seconds:" + LLM_TIMEOUT_SECONDS + "}") long llmTimeoutSeconds,
+                        InteractiveTraffic interactiveTraffic,
+                        OpsDashboardService dashboardService) {
         this.inspectorChatClient = inspectorChatClient;
         this.snapshotCollector = snapshotCollector;
         this.reporter = reporter;
@@ -232,22 +298,30 @@ public class OpsScheduler {
         this.audit = audit;
         this.diagnosisService = diagnosisService;
         this.llmTimeoutSeconds = llmTimeoutSeconds;
+        this.interactiveTraffic = interactiveTraffic;
+        this.dashboardService = dashboardService;
     }
 
     /**
      * 每 60 秒主动巡检一次，应用启动 30 秒后首次执行（给 Prometheus 留够抓取周期）。
-     * 用 fixedDelay 而非 fixedRate：巡检含 qwen3:8b 关闭思考链的推理耗时，
+     * 用 fixedDelay 而非 fixedRate：巡检含快通道 LLM 推理（默认远程 glm，本地 qwen3 兜底），
      * fixedDelay 保证两次巡检"结束→开始"间隔恰好 60 秒，不会任务堆积。
      */
     @Scheduled(fixedDelay = 60_000, initialDelay = 30_000)
     public void runInspection() {
         log.info("[OpsScheduler] 开始巡检...");
         audit.inspectionStarted();
+        if (dashboardService != null) {
+            dashboardService.inspectionStarted();
+        }
         long start = System.currentTimeMillis();
         Map<String, Object> snapshot = null;
         try {
             // 1. 预拉多目标指标快照（每目标 7 条核心指标 + self 的 BLOCKED>0 死锁二级诊断）
             snapshot = snapshotCollector.collect();
+            if (dashboardService != null) {
+                dashboardService.recordSnapshot(snapshot);
+            }
             // 观测前置闸：所有目标指标都不可观测时，不给 qwen 发请求——没有数据时模型只能猜，
             // 这段推理纯属烧 CPU；也不进入深度升级（r1 同样没有证据）。本轮显式记 BLIND，
             // 既不当 normal（会归档存量故障），也不当 parse_error（会误导去查模型/prompt）。
@@ -259,18 +333,40 @@ public class OpsScheduler {
                 return;
             }
             // 深度诊断正在占用同一个 Ollama（CPU 推理且 NUM_PARALLEL=1）：此时再发 qwen3 请求会
-            // 互相拖慢——实测 r1 被拖到 15 分钟硬超时，巡检也每轮 45 秒超时。主动让路：
+            // 互相拖慢——实测 r1 被拖到 15 分钟硬超时，巡检也每轮 LLM 超时。主动让路：
             // 本轮跳过 LLM、用阈值兜底保持监测；这是"让路"不是故障，不累计 LLM 失效计数
             if (diagnosisService.hasInflightTask()) {
                 audit.degradedPathTriggered("diagnosis_running", System.currentTimeMillis() - start);
                 handleDegraded(snapshot, start, false);
                 return;
             }
+            // 交互让路：有人正在等模型回话（对话 / RAG / 运维问答），同一 Ollama 严格串行——
+            // 本轮若排在交互生成之后，LLM 预算不够"排队 + prompt 求值"，会白丢一轮并误累计失效；
+            // 让路期间硬阈值兜底照常值守，同样是"让路"不是故障（口径同深度诊断，见类注释）
+            if (interactiveTraffic.shouldYield()) {
+                audit.degradedPathTriggered("interactive_active", System.currentTimeMillis() - start);
+                handleDegraded(snapshot, start, false);
+                return;
+            }
             // 2. 构造结构化 Prompt 让模型按目标判断，加超时保护避免 Ollama 卡死拖垮巡检
             String prompt = buildInspectionPrompt(snapshot);
-            String reply = callLlmWithTimeout(prompt);
+            // 标记"巡检推理在途"：交互请求可据此向用户如实说明"正在排队等巡检让出模型"
+            interactiveTraffic.inspectionStarted();
+            String reply;
+            LlmCallResult llmResult;
+            try {
+                llmResult = callLlmWithTimeout(prompt);
+                reply = llmResult.reply();
+            } finally {
+                interactiveTraffic.inspectionFinished();
+            }
             // LLM 正常返回：解除连续降级计数（LLM_UNAVAILABLE 事件由后续未降级轮按状态机归档）
             consecutiveDegradedRounds = 0;
+            if (llmResult.model() != null) {
+                metricsService.recordInspectionModel(llmResult.model());
+                metricsService.recordAIRequest(llmResult.model(), "inspection", llmResult.durationMs());
+                metricsService.recordTokenEstimate("inspection", prompt, reply);
+            }
 
             // 3. 解析模型输出（逐目标判定），分级响应
             handleInspectionResult(reply, snapshot, start);
@@ -295,25 +391,56 @@ public class OpsScheduler {
             if (snapshot != null) {
                 handleDegraded(snapshot, start, true);
             } else {
-                metricsService.recordInspection("error", System.currentTimeMillis() - start);
-                audit.inspectionFinished("error", System.currentTimeMillis() - start, "none");
+                long durationMs = System.currentTimeMillis() - start;
+                recordInspectionOutcome(null, "error", durationMs, true, Map.of());
+                audit.inspectionFinished("error", durationMs, "none");
                 // 堆栈已在上方 WARN 打过一次，这里只留一行结论避免同一异常双份堆栈
                 log.error("[OpsScheduler] 指标拉取也失败（{}），本轮巡检完全失败", e.toString());
             }
+        } finally {
+            if (dashboardService != null) {
+                dashboardService.inspectionFinished();
+            }
+        }
+    }
+
+    /**
+     * 统一记录一轮巡检收口：同步写入指标计数与实时看板遥测，保证两边状态口径一致。
+     * dashboardService 为空（旧单测构造器）时只做指标记录。
+     */
+    private void recordInspectionOutcome(Map<String, Object> snapshot, String status, long durationMs,
+                                         boolean degraded, Map<String, String> targetStatuses) {
+        metricsService.recordInspection(status, durationMs);
+        if (dashboardService != null) {
+            dashboardService.recordRound(snapshot, status, durationMs, degraded, targetStatuses);
         }
     }
 
     /**
      * 调用 LLM 并强制超时。调用跑在专用虚拟线程执行器上——超时 cancel 后底层 HTTP 不会中断，
      * 被占死的是廉价虚拟线程而非 commonPool 的平台工作线程；本巡检周期不再等待。
+     * 生产路径通过 {@code inspectionGateway} 走远程优先→远程备→本地 qwen3 兜底，并带回实际命中的模型名。
      */
-    private String callLlmWithTimeout(String prompt) throws TimeoutException, ExecutionException, InterruptedException {
-        CompletableFuture<String> future = CompletableFuture.supplyAsync(() ->
-                inspectorChatClient.prompt()
-                        .system(INSPECTION_SYSTEM_PROMPT)
-                        .user(prompt)
-                        .call()
-                        .content(), llmCalls);
+    private LlmCallResult callLlmWithTimeout(String prompt) throws TimeoutException, ExecutionException, InterruptedException {
+        CompletableFuture<LlmCallResult> future = CompletableFuture.supplyAsync(() -> {
+            long callStart = System.currentTimeMillis();
+            if (inspectionGateway != null) {
+                DeepChatGateway.CallResult<String> result = inspectionGateway.callWithBackend(backend ->
+                        backend.client().prompt()
+                                .system(INSPECTION_SYSTEM_PROMPT)
+                                .user(prompt)
+                                .call()
+                                .content());
+                return new LlmCallResult(result.value(), result.backend().model(),
+                        System.currentTimeMillis() - callStart);
+            }
+            String content = inspectorChatClient.prompt()
+                    .system(INSPECTION_SYSTEM_PROMPT)
+                    .user(prompt)
+                    .call()
+                    .content();
+            return new LlmCallResult(content, null, System.currentTimeMillis() - callStart);
+        }, llmCalls);
         try {
             return future.get(llmTimeoutSeconds, TimeUnit.SECONDS);
         } catch (TimeoutException te) {
@@ -324,8 +451,12 @@ public class OpsScheduler {
         }
     }
 
+    /** 一次巡检 LLM 调用的结果：正文 + 实际命中模型（旧测试桩可空）+ 耗时。 */
+    private record LlmCallResult(String reply, String model, long durationMs) {
+    }
+
     /**
-     * 降级路径：Ollama 不可用或让路（深度诊断运行 / 交互对话占用）时，直接基于指标快照做硬阈值判断。
+     * 降级路径：快通道 LLM 不可用（超时/异常）或让路（深度诊断运行 / 交互对话占用）时，直接基于指标快照做硬阈值判断。
      * 不走 LLM，不消耗 Token，逐目标产出与 LLM 等价的判定，仍接入状态机去重。
      * 同时跟踪 LLM 失效告警（{@link #trackLlmUnavailable}，让路轮由 trackUnavailable=false 跳过）。
      */
@@ -339,8 +470,9 @@ public class OpsScheduler {
             audit.fallbackResult("degraded", "逐目标阈值判定 " + judgments.size() + " 个", snapshot);
             routeJudgments(judgments, snapshot, start, true, null);
         } catch (Exception ex) {
-            metricsService.recordInspection("error", System.currentTimeMillis() - start);
-            audit.inspectionFinished("error", System.currentTimeMillis() - start, "none");
+            long durationMs = System.currentTimeMillis() - start;
+            recordInspectionOutcome(snapshot, "error", durationMs, true, Map.of());
+            audit.inspectionFinished("error", durationMs, "none");
             log.error("[OpsScheduler] 阈值兜底也失败: {}", ex.getMessage(), ex);
         }
     }
@@ -356,11 +488,10 @@ public class OpsScheduler {
         if (consecutiveDegradedRounds < LLM_UNAVAILABLE_ROUNDS) {
             return;
         }
-        String summary = "Ollama 持续不可用，巡检已连续 " + consecutiveDegradedRounds + " 轮降级";
-        String rootCause = "代码级兜底：LLM 服务连续 " + consecutiveDegradedRounds
-                + " 轮超时/异常，巡检以硬阈值降级运行，语义分析失效";
-        String suggestion = "检查 Ollama 进程与模型在位（GET /api/health/check）；"
-                + "恢复后巡检自动回到 AI 路径，连续 3 轮未降级后本事件自动归档";
+        String summary = "AI 引擎（Ollama）连续 " + consecutiveDegradedRounds + " 轮无响应，巡检改用固定阈值值守";
+        String rootCause = "原因：本地 AI 模型连续 " + consecutiveDegradedRounds
+                + " 轮超时或报错，这段时间巡检只能按固定阈值判断，没有 AI 语义分析";
+        String suggestion = "建议：确认 Ollama 服务与模型是否在运行；恢复后巡检自动回到 AI 判断，连续 3 轮正常后本事件自动归档";
         Incident incident = incidentStore.recordOrUpdate(
                 LLM_UNAVAILABLE_FP, "critical", summary, rootCause, suggestion);
         if (incident.isNew()) {
@@ -414,11 +545,9 @@ public class OpsScheduler {
         // 零流量轮升计数；其余情形（含指标不可观测 cpu<0）归零——"没观测到"不能当作"连续零流量"。
         // routeJudgments 入口另补充跨路径归零：任一路径观测到该目标 QPS≠0（有流量或查询失败）
         // 都会打断序列。cpu>=0 表示指标拉取正常（不是 -1 哨兵），此时 QPS=0 才有判定意义；
-        // 还要求此前观测到过流量——从未有流量的空闲实例 QPS=0 是常态，不是假死
-        if (qps > 0) {
-            observedTraffic.put(name, true);
-        }
-        boolean zeroQpsNow = qps == 0 && cpu >= 0 && observedTraffic.getOrDefault(name, false);
+        // 还要求最近具备连续真实流量基线——从未有流量或长期空闲的实例 QPS=0 是常态，不是假死
+        recordTrafficObservation(name, qps);
+        boolean zeroQpsNow = qps == 0 && cpu >= 0 && hasRecentTrafficBaseline(name);
         if (zeroQpsNow) {
             consecutiveZeroQpsRounds.merge(name, 1, Integer::sum);
         } else {
@@ -428,49 +557,95 @@ public class OpsScheduler {
         // 优先级：死锁 > OOM > 假死 > GC > CPU
         if (blocked > 0) {
             status = "critical";
-            rootCause.append("代码级兜底：存在 BLOCKED 线程（").append(blocked).append("），疑似死锁; ");
+            rootCause.append("规则判定：检测到 ").append((int) blocked).append(" 个线程被阻塞，疑似死锁; ");
             Object dd = block.get("deadlockDiagnosis");
             if (dd != null) {
-                rootCause.append("ThreadMXBean 诊断=").append(dd).append("; ");
+                rootCause.append("线程诊断=").append(dd).append("; ");
             }
         }
         if (heap > HEAP_CRITICAL_THRESHOLD) {
             status = "critical";
-            rootCause.append("代码级兜底：堆内存使用率 ").append(heap).append(" > ").append(HEAP_CRITICAL_THRESHOLD).append("; ");
+            rootCause.append("规则判定：堆内存使用率 ").append(formatPercent(heap))
+                    .append(" 超过 ").append(formatPercent(HEAP_CRITICAL_THRESHOLD)).append("; ");
         }
         if (zeroQpsNow) {
             int rounds = consecutiveZeroQpsRounds.getOrDefault(name, 0);
             if (rounds >= ZERO_QPS_CONFIRM_ROUNDS) {
                 status = "critical";
-                rootCause.append("代码级兜底：QPS=0 已持续 ").append(rounds)
-                        .append(" 轮，端口在但无请求，应用可能假死; ");
+                rootCause.append("规则判定：最近 1 分钟请求数为 0，已连续 ").append(rounds)
+                        .append(" 轮，服务可能已假死; ");
             } else if ("normal".equals(status)) {
                 status = "warning";
-                rootCause.append("代码级兜底：QPS=0（第 ").append(rounds)
-                        .append(" 轮，待确认——可能为空闲低流量，连续 ").append(ZERO_QPS_CONFIRM_ROUNDS)
-                        .append(" 轮后升级 critical）; ");
+                rootCause.append("规则判定：最近 1 分钟请求数为 0（第 ").append(rounds)
+                        .append(" 轮，待确认：可能只是空闲，连续 ").append(ZERO_QPS_CONFIRM_ROUNDS)
+                        .append(" 轮后升级为严重）; ");
             }
         }
-        if (gc5m > 10) {
+        if (gc5m > IncidentStore.GC_BUCKET_THRESHOLD) {
             if (!"critical".equals(status)) {
                 status = "warning";
             }
-            rootCause.append("代码级兜底：5min GC 次数 ").append(gc5m).append(" > 10，疑似内存泄漏; ");
+            rootCause.append("规则判定：5 分钟内垃圾回收 ").append((int) gc5m)
+                    .append(" 次，超过 ").append((int) IncidentStore.GC_BUCKET_THRESHOLD)
+                    .append(" 次，疑似内存泄漏; ");
         }
         if (cpu > CPU_WARN_THRESHOLD) {
             if ("normal".equals(status)) {
                 status = "warning";
             }
-            rootCause.append("代码级兜底：CPU 使用率 ").append(cpu).append(" > ").append(CPU_WARN_THRESHOLD).append("; ");
+            rootCause.append("规则判定：CPU 使用率 ").append(formatPercent(cpu))
+                    .append(" 超过 ").append(formatPercent(CPU_WARN_THRESHOLD)).append("; ");
         }
 
-        String summary = "normal".equals(status) ? "各项指标正常" : "阈值兜底：" + rootCause;
+        String summary = "normal".equals(status) ? "各项指标正常" : "规则判定：" + rootCause;
         String rc = rootCause.isEmpty() ? "N/A" : rootCause.toString().trim();
         String suggestion = "normal".equals(status)
                 ? "N/A"
-                : "本轮未走 AI（LLM 不可用，或被深度诊断/交互对话占用而让路），"
-                        + "建议检查 Ollama 与占用情况后等待自动恢复";
+                : "建议：本轮没有 AI 参与判断（AI 引擎无响应，或正在被深度诊断/对话占用），"
+                        + "请确认 AI 引擎状态后等待自动恢复";
         return new TargetJudgment(name, status, "medium", summary, rc, suggestion);
+    }
+
+    /**
+     * 记录一次 QPS 观测，维护目标级流量基线。
+     * <p>
+     * 连续有流量的轮数只在真实 QPS&gt;0 时累加；QPS=0 不立刻清零，否则"刚跌到零"的第一轮
+     * 就看不到之前累计的基线。零流量持续超过基线窗口后清零，迫使下一次访问重新累计，
+     * 避免隔了很久的一次旧流量永久武装假死判定。
+     */
+    private void recordTrafficObservation(String name, double qps) {
+        TrafficBaseline baseline = trafficBaselines.computeIfAbsent(name, ignored -> new TrafficBaseline());
+        if (qps >= ZERO_QPS_TRAFFIC_MIN_QPS) {
+            baseline.lastTrafficAt = Instant.now();
+            baseline.consecutiveTrafficRounds++;
+            baseline.zeroRoundsSinceTraffic = 0;
+            return;
+        }
+        if (qps > 0) {
+            // 只有零星低流量，不足以建立"随后跌到零=假死"的基线；清零连续计数
+            baseline.consecutiveTrafficRounds = 0;
+            baseline.zeroRoundsSinceTraffic = 0;
+            return;
+        }
+        if (qps == 0) {
+            baseline.zeroRoundsSinceTraffic++;
+            if (baseline.zeroRoundsSinceTraffic > ZERO_QPS_TRAFFIC_WINDOW_MINUTES) {
+                baseline.consecutiveTrafficRounds = 0;
+            }
+            return;
+        }
+        // qps<0：查询失败/无数据，不能算作"连续零流量"的一环，但也不建立流量基线。
+        baseline.zeroRoundsSinceTraffic = 0;
+    }
+
+    /** 是否具备"最近有持续真实流量"的假死判定基线 */
+    private boolean hasRecentTrafficBaseline(String name) {
+        TrafficBaseline baseline = trafficBaselines.get(name);
+        if (baseline == null || baseline.consecutiveTrafficRounds < ZERO_QPS_TRAFFIC_CONFIRM_ROUNDS) {
+            return false;
+        }
+        return Duration.between(baseline.lastTrafficAt, Instant.now()).toMinutes()
+                <= ZERO_QPS_TRAFFIC_WINDOW_MINUTES;
     }
 
     /**
@@ -605,6 +780,7 @@ public class OpsScheduler {
     private void routeJudgments(List<TargetJudgment> judgments, Map<String, Object> snapshot,
                                 long start, boolean degraded, String rawReply) {
         long durationMs = System.currentTimeMillis() - start;
+        Map<String, String> targetStatuses = new LinkedHashMap<>();
         try {
             // 空判定数组的防御性收敛：正常巡检至少有一个目标（self 永远在列），走到这里
             // 说明目标列表为空或上游裁剪异常。没有判定可路由时不能落到 worstStatus=normal，
@@ -613,7 +789,7 @@ public class OpsScheduler {
                 boolean blind = MetricsObservability.isSnapshotUnobservable(snapshot);
                 String status = blind ? (degraded ? "degraded_blind" : "blind")
                         : (degraded ? "degraded_unknown" : "parse_error");
-                metricsService.recordInspection(status, durationMs);
+                recordInspectionOutcome(snapshot, status, durationMs, degraded, Map.of());
                 audit.inspectionFinished(status, durationMs, "none");
                 if (blind) {
                     log.warn("[OpsScheduler] 本轮没有可路由的目标判定（指标全部不可观测），按 {} 收敛", status);
@@ -631,9 +807,7 @@ public class OpsScheduler {
             for (TargetJudgment j : judgments) {
                 Map<String, Object> block = blockOf(snapshot, j.target());
                 double qps = asDouble(block.get("qpsLast1m"));
-                if (qps > 0) {
-                    observedTraffic.put(j.target(), true);
-                }
+                recordTrafficObservation(j.target(), qps);
                 // 与降级路径 fallbackForTarget 同一口径（2026-11-13 修复）：只有精确观测到
                 // QPS=0 才允许"连续零流量"序列延续；qps>0（真实流量）与 qps<0（-1 哨兵 = 查询
                 // 失败/无数据）都打断序列——"没观测到"不能充当连续假死的一环，否则一次指标拉取
@@ -654,19 +828,33 @@ public class OpsScheduler {
                             + "判定为 unknown，存量事件保持不动", j.target());
                     status = STATUS_UNKNOWN;
                 }
-                // 空闲基线门控（与降级路径 fallbackForTarget 的 observedTraffic 口径对齐）：
-                // 从未观测到流量的实例 QPS=0 是常态，不是假死前兆；模型按 Prompt 第 3 条仍会判
-                // "低流量或假死待确认"warning，若放行则空闲环境每轮新增一条事件（实测 9 分钟才自愈）。
+                // 空闲基线门控（与降级路径 fallbackForTarget 的流量基线口径对齐）：
+                // 没有"连续多轮真实流量"的实例 QPS=0 是常态，不是假死前兆；模型按 Prompt
+                // 第 3 条仍会判"低流量或假死待确认"warning，若放行则空闲环境每轮新增一条事件。
                 // 仅在指纹只剩 ZERO_QPS（无死锁/高堆/高 CPU/GC 等硬信号）时降为 normal——
-                // 一旦观测过流量，同样的 QPS=0 就是真实假死信号，保持模型判定不动。
+                // 有持续流量后跌到零才是真实假死信号，保持模型判定。
                 boolean idleSuppressed = false;
+                // 无证据 warning 门控：模型偶发在全部指标正常、只有极低流量时仍判 warning
+                // （摘要常见"低流量或假死待确认"），此时指纹会退化成 WARNING|APP=target;（空特征）。
+                // 观测完整且 QPS>0 却没有任何指纹特征支撑的 warning 不是故障，降为 normal；
+                // 指标有缺失（-1 哨兵）时保留原判定，交给可观测性闸门/人工核对，不贸然归档。
+                String warningFp = IncidentStore.fingerprintOf(j.target(), "warning", block);
                 if ("warning".equalsIgnoreCase(status)
-                        && !observedTraffic.getOrDefault(j.target(), false)
+                        && warningFp.equals("WARNING|APP=" + j.target() + ";")
+                        && allMetricsObserved(block) && qps > 0) {
+                    audit.backstopTriggered(j.target(), status, "normal", "noAnomalySignal", 0.0);
+                    status = "normal";
+                    idleSuppressed = true;
+                }
+                if ("warning".equalsIgnoreCase(status)
+                        && !hasRecentTrafficBaseline(j.target())
                         && IncidentStore.fingerprintOf(j.target(), status, block).endsWith(";ZERO_QPS;")) {
                     audit.backstopTriggered(j.target(), status, "normal", "qpsLast1m", qps);
                     status = "normal";
                     idleSuppressed = true;
                 }
+                // 先记录本目标最终状态（含 unknown），供实时看板按目标展示
+                targetStatuses.put(j.target(), status);
                 // 契约外 status 且无硬信号命中：本轮该目标"判不了"——
                 // 既不进状态机（不误报），也不计入 normal 集合（其存量事件不归档，避免误判恢复）。
                 // 轮级状态标 unknown，运维从 aiops_inspection_total{status="unknown"} 可见。
@@ -686,11 +874,13 @@ public class OpsScheduler {
                     // （非门控路径）的漏报复核不受影响。
                     if (!degraded && !idleSuppressed && "low".equalsIgnoreCase(j.confidence())) {
                         String fp = IncidentStore.fingerprintOf(j.target(), "normal", block);
-                        diagnosisService.submitEscalated(
-                                DiagnosisTask.Trigger.LOW_CONFIDENCE,
-                                fp, block,
-                                "快通道判定目标=" + j.target() + " 为 normal 但自报 confidence=low，"
-                                        + "存在漏报可能，请深度复核指标快照。");
+                        if (!isZeroQpsFingerprint(fp)) {
+                            diagnosisService.submitEscalated(
+                                    DiagnosisTask.Trigger.LOW_CONFIDENCE,
+                                    fp, block,
+                                    "快通道判定目标=" + j.target() + " 为 normal 但自报 confidence=low，"
+                                            + "存在漏报可能，请深度复核指标快照。");
+                        }
                     }
                     continue;
                 }
@@ -698,7 +888,7 @@ public class OpsScheduler {
                 // AI 漏报兜底改判时，rootCause 追加标注，便于事后核对是 AI 对还是兜底对
                 String rootCause = status.equals(j.status())
                         ? j.rootCause()
-                        : j.rootCause() + " [代码级兜底已介入：" + status + "]";
+                        : j.rootCause() + " [规则判定已介入：" + status + "]";
                 String fp = IncidentStore.fingerprintOf(j.target(), status, block);
                 Incident incident = incidentStore.recordOrUpdate(fp, status, j.summary(), rootCause, j.suggestion());
                 if (incident.isNew()) {
@@ -738,20 +928,20 @@ public class OpsScheduler {
                 boolean blind = MetricsObservability.isSnapshotUnobservable(snapshot);
                 if (degraded) {
                     String status = blind ? "degraded_blind" : "degraded_unknown";
-                    metricsService.recordInspection(status, durationMs);
+                    recordInspectionOutcome(snapshot, status, durationMs, true, targetStatuses);
                     audit.inspectionFinished(status, durationMs, "none");
-                    log.warn("[OpsScheduler] 降级轮无任何可判定目标（{}），本轮按 {} 收敛",
+                    log.warn("[OpsScheduler] 降级轮无任何可判定目标（{}），本轮按 {} 收敛", 
                             blind ? "指标全部不可观测" : "Prometheus 指标不可观测", status);
                 } else if (blind) {
                     // AI 路径的防御性分支：前置闸已挡住正常轮，这里兜住直接调用/未来路径。
                     // 没有证据时不能把模型输出不可解析当成 parse_fail——那会反复唤醒 r1。
-                    metricsService.recordInspection("blind", durationMs);
+                    recordInspectionOutcome(snapshot, "blind", durationMs, false, targetStatuses);
                     audit.inspectionFinished("blind", durationMs, "none");
                     consecutiveParseFailures = 0;
                     log.warn("[OpsScheduler] 快通道输出不可用，且本轮指标全部不可观测，"
                             + "判为 blind，不升级深度诊断");
                 } else {
-                    metricsService.recordInspection("parse_error", durationMs);
+                    recordInspectionOutcome(snapshot, "parse_error", durationMs, false, targetStatuses);
                     audit.inspectionFinished("parse_error", durationMs, "none");
                     log.error("[OpsScheduler] 巡检结果中所有目标的 status 均不在契约内，模型原始输出：\n{}", rawReply);
                     consecutiveParseFailures++;
@@ -776,7 +966,8 @@ public class OpsScheduler {
             if (!unjudgedTargets.isEmpty() && rank(worstStatus) < rank(STATUS_UNKNOWN)) {
                 worstStatus = STATUS_UNKNOWN;
             }
-            metricsService.recordInspection((degraded ? "degraded_" : "") + worstStatus, durationMs);
+            recordInspectionOutcome(snapshot, (degraded ? "degraded_" : "") + worstStatus,
+                    durationMs, degraded, targetStatuses);
             if (allNormal) {
                 reporter.logNormal(snapshot, degraded);
             }
@@ -795,7 +986,8 @@ public class OpsScheduler {
             // 路由自身的意外异常也不能让调度器崩：按 parse_error 收敛（下一轮自愈）。
             // 这是路由/簿记代码的 bug 而非模型输出问题，不计入连续解析失败计数——
             // 深度模型重新解析也走不进路由，升级无意义，且不应稀释"真解析失败"的阈值
-            metricsService.recordInspection(degraded ? "degraded_parse_error" : "parse_error", durationMs);
+            recordInspectionOutcome(snapshot, degraded ? "degraded_parse_error" : "parse_error",
+                    durationMs, degraded, targetStatuses);
             audit.inspectionFinished((degraded ? "degraded_" : "") + "parse_error", durationMs, "none");
             log.error("[OpsScheduler] 巡检结果路由失败，模型原始输出：\n{}", rawReply, e);
         }
@@ -819,13 +1011,13 @@ public class OpsScheduler {
             if (MetricsObservability.isSnapshotUnobservable(snapshot)) {
                 // 防御性兜底：正常轮已在前置闸直接走 blind，不会走到这里；保留此分支防止未来
                 // 调用方绕过前置闸时把"没有指标"误记成"模型解析失败"并唤醒 r1。
-                metricsService.recordInspection("blind", durationMs);
+                recordInspectionOutcome(snapshot, "blind", durationMs, false, Map.of());
                 audit.inspectionFinished("blind", durationMs, "none");
                 consecutiveParseFailures = 0;
                 log.warn("[OpsScheduler] 快通道输出无法解析，但指标快照全部不可观测，判为 blind，不升级深度诊断");
                 return;
             }
-            metricsService.recordInspection("parse_error", durationMs);
+            recordInspectionOutcome(snapshot, "parse_error", durationMs, false, Map.of());
             audit.inspectionFinished("parse_error", durationMs, "none");
             log.error("[OpsScheduler] 巡检结果解析失败，模型原始输出：\n{}", reply);
             // 4.3：连续解析失败 → 升级深度模型
@@ -858,6 +1050,12 @@ public class OpsScheduler {
      * @return 应提交的 trigger；无需升级返回 null
      */
     static String chooseEscalationTrigger(Incident incident, String confidence, Instant now) {
+        // ZERO_QPS 绝不自动升级深度诊断：空闲/低流量是开发环境常态，r1 的 CPU 推理会反过来
+        // 压低 QPS、拖慢巡检，形成"零流量→深度诊断→更零流量"的自激循环。真实假死仍会以
+        // critical 事件保留在状态机与告警里，需要时可以人工 POST /api/diagnosis 触发。
+        if (isZeroQpsFingerprint(incident.fingerprint())) {
+            return null;
+        }
         if (incident.isNew()
                 && "critical".equalsIgnoreCase(incident.severity())
                 && containsWriteAction(incident.suggestion())) {
@@ -871,6 +1069,14 @@ public class OpsScheduler {
             return DiagnosisTask.Trigger.LOW_CONFIDENCE;
         }
         return null;
+    }
+
+    /**
+     * 是否为只剩 QPS=0 的事件指纹（如 {@code WARNING|APP=aiops-copilot;ZERO_QPS;}）。
+     * 这类事件由空闲/低流量触发，不能自动升级本地 r1 深度诊断。
+     */
+    static boolean isZeroQpsFingerprint(String fingerprint) {
+        return fingerprint != null && fingerprint.endsWith(";ZERO_QPS;");
     }
 
     /**
@@ -920,7 +1126,7 @@ public class OpsScheduler {
      * 不允许被一句"正常"或"没说话"盖过去。
      * 每次介入都写审计，便于事后核对是 AI 对还是兜底对：aiStatus 透传原始判定
      * （normal 或 unknown——"模型没给出可判定级别"不得冒充"模型判了 normal"，2026-11-14 修正）；
-     * rootCause 的"[代码级兜底已介入：...]"标注由调用方 routeJudgments 追加。
+     * rootCause 的"[规则判定已介入：...]"标注由调用方 routeJudgments 追加。
      */
     private String applyThresholdBackstop(String targetName, String status, Map<String, Object> block) {
         if (!"normal".equalsIgnoreCase(status) && !STATUS_UNKNOWN.equals(status)) {
@@ -1035,10 +1241,25 @@ public class OpsScheduler {
         };
     }
 
+    /** 六项核心指标是否都拿到了有效观测值（不含 -1 哨兵；error 块自然为 false） */
+    private static boolean allMetricsObserved(Map<String, Object> block) {
+        if (block.containsKey("error")) return false;
+        for (String key : List.of("cpuUsage", "heapUsage", "qpsLast1m", "blockedThreads",
+                "gcCountLast5m", "maxRequestSeconds")) {
+            if (asDouble(block.get(key)) < 0) return false;
+        }
+        return true;
+    }
+
     /** 把指标值安全转为 double；非数字或 null 返回 -1（与指标拉取失败的哨兵值一致） */
     private static double asDouble(Object v) {
         if (v instanceof Number) return ((Number) v).doubleValue();
         return -1;
+    }
+
+    /** 把 0~1 的比率写成百分比（面向值班人员，避免 0.96 这类裸小数） */
+    private static String formatPercent(double ratio) {
+        return String.format(Locale.ROOT, "%.1f%%", ratio * 100);
     }
 
     /**

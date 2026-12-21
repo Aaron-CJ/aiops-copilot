@@ -21,6 +21,7 @@ import com.aiops.aiopscopilot.common.audit.AuditLogger;
 import com.aiops.aiopscopilot.service.MetricsService;
 import com.aiops.aiopscopilot.service.OpsAlertReporter;
 import com.aiops.aiopscopilot.service.SnapshotCollector;
+import com.aiops.aiopscopilot.service.chat.DeepChatGateway;
 
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 
@@ -117,7 +118,7 @@ class DiagnosisServiceTest {
     void autoEscalationIsSuppressedWhenAllTargetMetricsAreUnobservable() {
         MetricsService metrics = mock(MetricsService.class);
         AuditLogger audit = mock(AuditLogger.class);
-        DiagnosisService guarded = new DiagnosisService(null, null, mock(OpsAlertReporter.class),
+        DiagnosisService guarded = new DiagnosisService((ChatClient) null, null, mock(OpsAlertReporter.class),
                 audit, metrics, Duration.ofMinutes(15), QUEUE_CAPACITY,
                 DEDUP_WINDOW_MINUTES, MAX_FINISHED_TASKS, Duration.ZERO);
         Map<String, Object> blindSnapshot = Map.of("targets", Map.of(
@@ -131,6 +132,120 @@ class DiagnosisServiceTest {
                 DiagnosisTask.Trigger.PARSE_FAIL, "metrics_unobservable");
         verify(audit).deepDiagnosisSuppressed(
                 DiagnosisTask.Trigger.PARSE_FAIL, "PARSE_FAIL", "metrics_unobservable");
+    }
+
+    /**
+     * 可选严格远程模式（auto-requires-remote=true）：无远程模型的纯本地环境直接抑制自动升级；
+     * 默认 false 时自动升级仍走完整降级链，由下方用例覆盖。
+     */
+    @Test
+    void strictRemoteModeSuppressesAutoEscalationWhenOnlyLocalModelAvailable() {
+        MetricsService metrics = mock(MetricsService.class);
+        AuditLogger audit = mock(AuditLogger.class);
+        DiagnosisService guarded = new DiagnosisService(
+                DeepChatGateway.localOnly(null, "deepseek-r1:8b"), null,
+                mock(OpsAlertReporter.class), audit, metrics, Duration.ofMinutes(15),
+                QUEUE_CAPACITY, DEDUP_WINDOW_MINUTES, MAX_FINISHED_TASKS, Duration.ZERO, 1, true);
+
+        assertNull(guarded.submitEscalated(
+                DiagnosisTask.Trigger.PERSISTENT, "CRITICAL|DEADLOCK;",
+                Map.of("cpuUsage", 0.99), "严格远程模式下不应自动唤醒 r1"));
+        verify(metrics).recordDiagnosisSuppressed(
+                DiagnosisTask.Trigger.PERSISTENT, "remote_model_required");
+        verify(audit).deepDiagnosisSuppressed(
+                DiagnosisTask.Trigger.PERSISTENT, "CRITICAL|DEADLOCK;", "remote_model_required");
+    }
+
+    /** 默认链路：两个远程模型都失败时，自动升级的深度诊断必须回落本地 r1 并成功产出报告 */
+    @Test
+    void autoEscalationFallsBackToLocalWhenAllRemotesFail() throws Exception {
+        List<String> prompts = new ArrayList<>();
+        ChatClient primary = fakeChatClient(new ArrayList<>(), null,
+                new RuntimeException[]{new RuntimeException("glm-4.7-flash 连接超时")});
+        ChatClient secondary = fakeChatClient(new ArrayList<>(), null,
+                new RuntimeException[]{new RuntimeException("glm-4-flash-250414 429")});
+        ChatClient localClient = fakeChatClient(prompts, new String[]{"# 本地兜底诊断报告"}, null);
+        DeepChatGateway gateway = new DeepChatGateway(
+                new DeepChatGateway.Backend("ollama", "deepseek-r1:8b", localClient, null),
+                List.of(
+                        new DeepChatGateway.Backend("zhipu", "glm-4.7-flash", primary, null),
+                        new DeepChatGateway.Backend("zhipu", "glm-4-flash-250414", secondary, null)));
+
+        service = new DiagnosisService(gateway, null, mock(OpsAlertReporter.class),
+                mock(AuditLogger.class), mock(MetricsService.class), Duration.ofMinutes(1),
+                QUEUE_CAPACITY, DEDUP_WINDOW_MINUTES, MAX_FINISHED_TASKS, Duration.ZERO, 1, false);
+        service.start();
+
+        DiagnosisTask task = service.submitEscalated(
+                DiagnosisTask.Trigger.PERSISTENT, "CRITICAL|DEADLOCK;",
+                Map.of("cpuUsage", 0.99), "远程全失败也必须回落本地 r1");
+        assertNotNull(task);
+        awaitStatus(task.taskId(), DiagnosisTask.Status.SUCCEEDED);
+        assertEquals("# 本地兜底诊断报告", service.get(task.taskId()).report());
+        assertEquals("deepseek-r1:8b", service.get(task.taskId()).model(),
+                "任务终态必须记录实际兜底命中的本地模型名");
+        assertFalse(prompts.isEmpty(), "本地兜底模型应收到诊断 Prompt");
+    }
+
+    /** 即使绕过了 OpsScheduler 的升级规则，ZERO_QPS 也必须在服务层被拦住 */
+    @Test
+    void zeroQpsFingerprintIsNeverAutoDiagnosed() {
+        MetricsService metrics = mock(MetricsService.class);
+        AuditLogger audit = mock(AuditLogger.class);
+        DiagnosisService guarded = new DiagnosisService(
+                DeepChatGateway.localOnly(null, "deepseek-r1:8b"), null,
+                mock(OpsAlertReporter.class), audit, metrics, Duration.ofMinutes(15),
+                QUEUE_CAPACITY, DEDUP_WINDOW_MINUTES, MAX_FINISHED_TASKS, Duration.ZERO, 1, false);
+
+        assertNull(guarded.submitEscalated(
+                DiagnosisTask.Trigger.PERSISTENT, "WARNING|APP=aiops-copilot;ZERO_QPS;",
+                Map.of("cpuUsage", 0.1), "空闲误报不应唤醒 r1"));
+        verify(metrics).recordDiagnosisSuppressed(
+                DiagnosisTask.Trigger.PERSISTENT, "zero_qps_no_auto_diagnosis");
+        verify(audit).deepDiagnosisSuppressed(
+                DiagnosisTask.Trigger.PERSISTENT, "WARNING|APP=aiops-copilot;ZERO_QPS;",
+                "zero_qps_no_auto_diagnosis");
+    }
+
+    /** 即使开启严格远程模式，手动提交仍允许使用本地模型（运维明确知情、按需触发） */
+    @Test
+    void manualSubmissionStillAllowedWhenOnlyLocalModelAvailable() {
+        SnapshotCollector collector = mock(SnapshotCollector.class);
+        when(collector.collect()).thenReturn(Map.of("cpuUsage", 0.1));
+        service = new DiagnosisService(
+                DeepChatGateway.localOnly(null, "deepseek-r1:8b"), collector,
+                mock(OpsAlertReporter.class), mock(AuditLogger.class), mock(MetricsService.class),
+                Duration.ofMinutes(15), QUEUE_CAPACITY, DEDUP_WINDOW_MINUTES,
+                MAX_FINISHED_TASKS, Duration.ZERO, 1, true);
+
+        assertNotNull(service.submitManual("手动诊断仍可使用本地模型"),
+                "remote-only 闸门只应拦截自动升级，不能把人工入口也关掉");
+    }
+
+    /**
+     * 同一指纹每小时最多自动提交一次：首个任务成功后再提交同指纹，必须被 hourly_cap 拒绝。
+     * 防抖窗口设为 0，确保拒绝原因确实是每小时上限，而不是 10 分钟防抖。
+     */
+    @Test
+    void hourlyCapRejectsSecondAutoEscalationForSameFingerprint() throws Exception {
+        ChatClient fakeClient = fakeChatClient(new ArrayList<>(),
+                new ArrayDeque<>(List.of("# 第一次诊断报告")));
+        AuditLogger audit = mock(AuditLogger.class);
+        MetricsService metrics = mock(MetricsService.class);
+        service = new DiagnosisService(DeepChatGateway.localOnly(fakeClient, "local"), null,
+                mock(OpsAlertReporter.class), audit, metrics, Duration.ofMinutes(1),
+                QUEUE_CAPACITY, 0, MAX_FINISHED_TASKS, Duration.ZERO, 1, false);
+        service.start();
+
+        DiagnosisTask first = service.submitEscalated(
+                DiagnosisTask.Trigger.PERSISTENT, "FP|CAP;", Map.of("cpuUsage", 0.2), null);
+        awaitStatus(first.taskId(), DiagnosisTask.Status.SUCCEEDED);
+
+        assertNull(service.submitEscalated(
+                        DiagnosisTask.Trigger.PERSISTENT, "FP|CAP;", Map.of("cpuUsage", 0.2), null),
+                "同一指纹一小时内第二次自动升级必须被硬限流拒绝");
+        verify(audit).deepDiagnosisRejected(
+                DiagnosisTask.Trigger.PERSISTENT, "FP|CAP;", "hourly_cap");
     }
 
     /** 队列满（容量 20 且 worker 不启动）：第 21 个被拒 */
@@ -460,6 +575,41 @@ class DiagnosisServiceTest {
         assertNotNull(m1);
         assertNotNull(m2);
         assertNotEquals(m1.taskId(), m2.taskId());
+    }
+
+    /** 最近任务列表：按创建时间倒序返回，limit 生效 */
+    @Test
+    void recentTasksAreNewestFirstAndLimited() throws Exception {
+        service = newService(null, null);
+        Map<String, DiagnosisTask> store = taskStore();
+        store.put("old", standaloneTask("old", "2026-12-19T02:00:00Z"));
+        store.put("new", standaloneTask("new", "2026-12-19T04:00:00Z"));
+        store.put("mid", standaloneTask("mid", "2026-12-19T03:00:00Z"));
+
+        assertEquals(List.of("new", "mid", "old"),
+                service.recentTasks(10).stream().map(DiagnosisTask::taskId).toList());
+        assertEquals(List.of("new", "mid"),
+                service.recentTasks(2).stream().map(DiagnosisTask::taskId).toList());
+    }
+
+    /** limit 防御性收敛到 1..100：非法下限不抛错，超大上限不无界返回 */
+    @Test
+    void recentTasksLimitIsClamped() throws Exception {
+        service = newService(null, null);
+        Map<String, DiagnosisTask> store = taskStore();
+        for (int i = 0; i < 105; i++) {
+            store.put("t" + i, standaloneTask("t" + i,
+                    String.format("2026-12-19T03:%02d:%02dZ", i / 60, i % 60)));
+        }
+
+        assertEquals(100, service.recentTasks(1000).size());
+        assertEquals(1, service.recentTasks(0).size());
+        assertEquals(1, service.recentTasks(-5).size());
+    }
+
+    private DiagnosisTask standaloneTask(String taskId, String createdAt) {
+        return new DiagnosisTask(taskId, DiagnosisTask.Trigger.MANUAL, "manual", Map.of(), null,
+                DiagnosisTask.Status.PENDING, null, null, Instant.parse(createdAt), null, null, null);
     }
 
     /** 任务完成后 10 分钟窗口内同指纹仍被拦截；窗口过期后放行（FINISHED 不算在途，时间窗兜底） */

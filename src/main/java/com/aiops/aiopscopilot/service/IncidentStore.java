@@ -9,6 +9,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 /**
@@ -56,6 +57,23 @@ public class IncidentStore {
 
     /** fingerprint → Incident */
     private final Map<String, Incident> incidents = new ConcurrentHashMap<>();
+    /** 可选的持久化层（单测直接 new 时为 null，纯内存）。 */
+    private volatile AiopsStatePersistence persistence;
+
+    @Autowired(required = false)
+    void setPersistence(AiopsStatePersistence persistence) {
+        this.persistence = persistence;
+        for (Incident inc : persistence.loadIncidents()) {
+            incidents.put(inc.fingerprint(), inc);
+        }
+    }
+
+    private void persist() {
+        AiopsStatePersistence p = persistence;
+        if (p != null) {
+            p.saveIncidents(List.copyOf(incidents.values()));
+        }
+    }
 
     /**
      * 记录或更新一个故障事件。
@@ -84,6 +102,7 @@ public class IncidentStore {
             out[0] = updated;
             return updated;
         });
+        persist();
         return out[0];
     }
 
@@ -148,6 +167,7 @@ public class IncidentStore {
                 resolved.add(result);
             }
         }
+        persist();
         return resolved;
     }
 
@@ -156,6 +176,22 @@ public class IncidentStore {
         return (int) incidents.values().stream()
                 .filter(i -> i.status == IncidentStatus.NEW || i.status == IncidentStatus.ACTIVE)
                 .count();
+    }
+
+    /**
+     * 只读快照：返回当前仍在保留窗口内的全部事件（活跃事件 + 1 小时内已恢复事件）。
+     * 供实时看板展示事件列表，不修改状态机，也不清理过期记录（清理仍由巡检轮次负责）。
+     */
+    public List<Incident> list() {
+        Instant cutoff = Instant.now().minus(RESOLVED_TTL);
+        List<Incident> out = new ArrayList<>();
+        for (Incident inc : incidents.values()) {
+            if (inc.status == IncidentStatus.RESOLVED && inc.lastSeen.isBefore(cutoff)) {
+                continue;
+            }
+            out.add(inc);
+        }
+        return List.copyOf(out);
     }
 
     /**

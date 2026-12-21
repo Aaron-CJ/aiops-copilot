@@ -90,6 +90,20 @@ class PrometheusToolTest {
         }
     }
 
+    /**
+     * 慢请求查询必须排除 SSE 长连接（会话流/资产流）及其 /error 错误分发：连接开着数分钟会被算成
+     * 105s/1830s 级（/error 错误分发甚至继承整条 SSE 时长，实测 9045s）"最大请求耗时"，
+     * 导致与接口性能无关的 SLOW_REQ 误报。
+     */
+    @Test
+    void jvmDefaultProfile_excludesSseStreamsFromSlowRequestMetric() {
+        String promql = PrometheusTool.jvmDefaultProfile().get("maxRequestSeconds");
+        assertTrue(promql != null && promql.contains("uri!~"), "缺少 uri 排除条件: " + promql);
+        assertTrue(promql.contains("/api/chat/conversations/[^/]+/stream"), promql);
+        assertTrue(promql.contains("/api/chat/assets/stream"), promql);
+        assertTrue(promql.contains("|/error"), promql);
+    }
+
     private static Method parseValue;
     private static PrometheusTool tool;
 
@@ -147,5 +161,19 @@ class PrometheusToolTest {
     @Test
     void nullReturnsSentinel() {
         assertEquals(SENTINEL, parse(null), 0d);
+    }
+
+    /**
+     * 长连接 SSE（会话流/资产流）持续打开数分钟直到关页，duration max 会达到 105s/1830s 级，
+     * 属于"连接存活时长"而不是慢请求；maxRequestSeconds 的 PromQL 必须排除这两个流式路径，
+     * 否则每次对话/手机端资产推送都会误报 SLOW_REQ。
+     */
+    @Test
+    void snapshotQueryExcludesStreamingEndpointsFromSlowRequest() {
+        String template = PrometheusTool.jvmDefaultProfile().get("maxRequestSeconds");
+
+        assertTrue(template.contains("uri!~"), "必须用 uri!~ 排除流式 SSE 路径：" + template);
+        assertTrue(template.contains("/api/chat/conversations/[^/]+/stream"), "必须排除会话流：" + template);
+        assertTrue(template.contains("/api/chat/assets/stream"), "必须排除资产流：" + template);
     }
 }

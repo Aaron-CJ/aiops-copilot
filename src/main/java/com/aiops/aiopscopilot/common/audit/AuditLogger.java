@@ -103,4 +103,14 @@ public class AuditLogger {
     public void deepDiagnosisRejected(String trigger, String fingerprint, String reason) {
         audit.info("深度诊断|REJECTED|trigger={}|fingerprint={}|reason={}", trigger, fingerprint, reason);
     }
+
+    /** 数据备份完成/失败：dir 是备份目录名，trigger 为 scheduled/manual */
+    public void backupFinished(String dir, String trigger, String result) {
+        audit.info("备份|FINISHED|dir={}|trigger={}|result={}", dir, trigger, result);
+    }
+
+    /** 助手头像等图片资产的配置变更审计 */
+    public void configChanged(String domain, String action, String id, String detail) {
+        audit.info("配置|CHANGED|domain={}|action={}|id={}|detail={}", domain, action, id, detail);
+    }
 }

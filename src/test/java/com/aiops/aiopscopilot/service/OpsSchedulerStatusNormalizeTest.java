@@ -3,6 +3,7 @@ package com.aiops.aiopscopilot.service;
 import com.aiops.aiopscopilot.common.audit.AuditLogger;
 import com.aiops.aiopscopilot.service.diagnosis.DiagnosisService;
 import com.aiops.aiopscopilot.service.diagnosis.DiagnosisTask;
+import com.aiops.aiopscopilot.service.chat.InteractiveTraffic;
 
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 
@@ -72,7 +73,7 @@ class OpsSchedulerStatusNormalizeTest {
         MetricsService metricsService = new MetricsService(registry);
         diagnosisService = mock(DiagnosisService.class);
         scheduler = new OpsScheduler(null, null, reporter, metricsService,
-                incidentStore, new AuditLogger(), diagnosisService, 45);
+                incidentStore, new AuditLogger(), diagnosisService, 45, new InteractiveTraffic(0));
         handleMethod = OpsScheduler.class.getDeclaredMethod(
                 "handleInspectionResult", String.class, Map.class, long.class);
         handleMethod.setAccessible(true);
@@ -204,7 +205,7 @@ class OpsSchedulerStatusNormalizeTest {
                 Map.of(SELF, blocked));
 
         verify(reporter, times(1)).report(startsWith("CRITICAL|APP=" + SELF + ";"), eq("critical"),
-                anyString(), contains("代码级兜底"), anyString(), any(), anyString());
+                anyString(), contains("规则判定"), anyString(), any(), anyString());
         assertEquals(1, incidentStore.activeCount(), "硬信号命中的目标必须建事件，不得静默");
     }
 
@@ -219,7 +220,7 @@ class OpsSchedulerStatusNormalizeTest {
                 Map.of(SELF, hotCpu));
 
         verify(reporter, times(1)).report(startsWith("WARNING|APP=" + SELF + ";"), eq("warning"),
-                anyString(), contains("代码级兜底"), anyString(), any(), anyString());
+                anyString(), contains("规则判定"), anyString(), any(), anyString());
         assertEquals(1, incidentStore.activeCount());
     }
 
@@ -333,16 +334,18 @@ class OpsSchedulerStatusNormalizeTest {
     }
 
     /**
-     * 对照组：观测到过流量后归零，就是真实的假死前兆，门控必须放行——
+     * 对照组：连续多轮真实流量后归零，就是真实的假死前兆，门控必须放行——
      * 否则修复"空闲误报"会把"假死漏报"引进来。
      */
     @Test
     void zeroQpsWarningStillRaisedAfterTrafficWasObserved() throws Exception {
-        // 第一轮有真实流量：observedTraffic 置位
-        handleMulti("{\"targets\":[{\"name\":\"" + SELF + "\",\"status\":\"normal\",\"confidence\":\"high\","
-                + "\"summary\":\"各项指标正常\",\"rootCause\":\"N/A\",\"suggestion\":\"N/A\"}]}",
-                Map.of(SELF, HEALTHY_BLOCK));
-        // 第二轮流量归零：应正常报 warning 并建事件
+        // 连续 3 轮真实流量才建立基线；单次访问不武装假死判定
+        for (int i = 0; i < OpsScheduler.ZERO_QPS_TRAFFIC_CONFIRM_ROUNDS; i++) {
+            handleMulti("{\"targets\":[{\"name\":\"" + SELF + "\",\"status\":\"normal\",\"confidence\":\"high\","
+                    + "\"summary\":\"各项指标正常\",\"rootCause\":\"N/A\",\"suggestion\":\"N/A\"}]}",
+                    Map.of(SELF, HEALTHY_BLOCK));
+        }
+        // 流量归零：应正常报 warning 并建事件
         handleMulti("{\"targets\":[{\"name\":\"" + SELF + "\",\"status\":\"warning\",\"confidence\":\"high\","
                 + "\"summary\":\"QPS 归零，疑似假死\",\"rootCause\":\"QPS=0\",\"suggestion\":\"确认服务状态\"}]}",
                 Map.of(SELF, IDLE_BLOCK));
@@ -373,6 +376,64 @@ class OpsSchedulerStatusNormalizeTest {
     // normal+low（非门控路径）的漏报复核升级已由 OpsSchedulerEscalationWiringTest
     // .normalWithLowConfidenceSubmitsLowConfidenceReview 单一事实来源覆盖（断言更细：
     // 精确指纹与精确快照块），且该用例同样流经门控分支（normal 时门控跳过），不再重复。
+
+    // ==================== D. 无指标证据的 warning 门控 ====================
+
+    /**
+     * 实测日志（2026-12-17 00:17 等）：全部指标健康且 QPS 很小但 >0 时，模型仍按
+     * "低流量或假死待确认"判 warning，指纹退化为 WARNING|APP=...;（空特征），
+     * 每次生成一条误报事件。没有任何指纹特征支撑的 warning 必须降为 normal。
+     */
+    @Test
+    void featurelessWarningOnHealthyMetricsIsSuppressed() throws Exception {
+        handleMulti("{\"targets\":[{\"name\":\"" + SELF + "\",\"status\":\"warning\",\"confidence\":\"high\","
+                + "\"summary\":\"低流量或假死待确认\",\"rootCause\":\"QPS 偏低\",\"suggestion\":\"观察\"}]}",
+                Map.of(SELF, HEALTHY_BLOCK));
+
+        verify(reporter, never()).report(anyString(), anyString(), anyString(),
+                anyString(), anyString(), any(), anyString());
+        assertEquals(0, incidentStore.activeCount(), "空特征 warning 不得建事件");
+    }
+
+    /**
+     * 对照组：若指纹带有真实慢请求特征（SLOW_REQ），即使 QPS>0、其他指标正常也必须保留，
+     * 不能被"空特征门控"误杀。
+     */
+    @Test
+    void warningWithSlowRequestFeatureIsNotSuppressedByFeaturelessGate() throws Exception {
+        Map<String, Object> slow = Map.of(
+                "cpuUsage", 0.1, "heapUsage", 0.2, "qpsLast1m", 5.0,
+                "blockedThreads", 0.0, "gcCountLast5m", 0.0, "maxRequestSeconds", 8.0);
+        handleMulti("{\"targets\":[{\"name\":\"" + SELF + "\",\"status\":\"warning\",\"confidence\":\"high\","
+                + "\"summary\":\"存在慢接口\",\"rootCause\":\"maxRequestSeconds=8\",\"suggestion\":\"排查\"}]}",
+                Map.of(SELF, slow));
+
+        verify(reporter, times(1)).report(eq("WARNING|APP=" + SELF + ";SLOW_REQ;"), eq("warning"),
+                anyString(), anyString(), anyString(), any(), anyString());
+    }
+
+    /**
+     * 零星低流量不足以武装假死基线：连续 3 轮 QPS=0.2（约 12 次/分钟）后归零是正常空闲，
+     * 不得产生 ZERO_QPS 假死告警（实测本地单用户应用每次使用后都会被低流量武装）。
+     */
+    @Test
+    void sporadicLowTrafficDoesNotArmZeroQpsBaseline() throws Exception {
+        Map<String, Object> lowTraffic = Map.of(
+                "cpuUsage", 0.05, "heapUsage", 0.2, "qpsLast1m", 0.2,
+                "blockedThreads", 0.0, "gcCountLast5m", 0.0, "maxRequestSeconds", 0.1);
+        for (int i = 0; i < OpsScheduler.ZERO_QPS_TRAFFIC_CONFIRM_ROUNDS + 1; i++) {
+            handleMulti("{\"targets\":[{\"name\":\"" + SELF + "\",\"status\":\"normal\",\"confidence\":\"high\","
+                    + "\"summary\":\"各项指标正常\",\"rootCause\":\"N/A\",\"suggestion\":\"N/A\"}]}",
+                    Map.of(SELF, lowTraffic));
+        }
+        handleMulti("{\"targets\":[{\"name\":\"" + SELF + "\",\"status\":\"warning\",\"confidence\":\"high\","
+                + "\"summary\":\"低流量或假死待确认\",\"rootCause\":\"QPS=0\",\"suggestion\":\"观察\"}]}",
+                Map.of(SELF, IDLE_BLOCK));
+
+        verify(reporter, never()).report(anyString(), anyString(), anyString(),
+                anyString(), anyString(), any(), anyString());
+        assertEquals(0, incidentStore.activeCount(), "低流量后空闲不得判假死");
+    }
 
     // ==================== 辅助方法 ====================
 

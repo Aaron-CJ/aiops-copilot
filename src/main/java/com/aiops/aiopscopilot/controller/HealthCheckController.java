@@ -9,6 +9,12 @@ import java.util.List;
 import java.util.Map;
 
 import com.aiops.aiopscopilot.common.result.Result;
+import com.aiops.aiopscopilot.service.MetricsService;
+import com.aiops.aiopscopilot.service.ObservabilitySourcesService;
+import com.aiops.aiopscopilot.service.diagnosis.DiagnosisService;
+import com.aiops.aiopscopilot.service.chat.DeepChatGateway;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -24,11 +30,14 @@ import tools.jackson.databind.ObjectMapper;
  * <p>
  * 检查维度：
  * <ol>
- *   <li>Ollama（LLM 推理服务）——GET /api/tags，并校验快通道（巡检/交互）、深度诊断、embedding
- *       三个模型已拉取
- *       （进程活着但模型缺失时巡检会全走降级，部署自检必须暴露，报 WARN）</li>
+ *   <li>Ollama / 模型运行态——若已配置远程模型且网关可走远程，直接返回 UP（mode=remote、provider、
+ *       降级链）；否则 GET /api/tags 校验快通道、深度诊断、embedding 三个本地模型已拉取
+ *       （进程活着但模型缺失时报 WARN；本地兜底关闭且无远程时 DOWN）</li>
  *   <li>Milvus（向量数据库）——GET /healthz（9091 端口）</li>
  *   <li>Prometheus（指标采集）——GET /-/healthy</li>
+ *   <li>巡检状态——最近一轮的终态（blind 表示指标全部不可观测，巡检无法判定）</li>
+ *   <li>aiRuntime——各通道最近实际命中的模型与降级次数；diagnosis——队列/worker 运行态；
+ *       observability——可选外部观测源摘要</li>
  *   <li>JVM 堆内存——Runtime.freeMemory / maxMemory</li>
  *   <li>磁盘空间——File.usableSpace</li>
  * </ol>
@@ -52,14 +61,46 @@ public class HealthCheckController {
     private final String prometheusBaseUrl;
     /** 巡检/交互（fast）、深度诊断（chat）、RAG（embedding）依赖的三个模型，缺失即全线降级 */
     private final List<String> requiredModels;
+    /** 最近一轮巡检状态：Prometheus 挂掉时指标看不到，必须让健康检查本身能暴露盲巡 */
+    private final MetricsService metricsService;
+    /** 远程模型网关；测试用旧构造器传入 null，行为与改造前一致 */
+    private final DeepChatGateway deepChatGateway;
+    private final boolean localFallbackEnabled;
+    /** 诊断队列/worker 运行态；测试构造器未注入时为 null，健康检查不输出该块。 */
+    private DiagnosisService diagnosisService;
+    /** 可选外部观测源（Alertmanager/Loki/Tempo）；测试构造器未注入时为 null。 */
+    private volatile ObservabilitySourcesService observabilitySources;
 
+    @Autowired(required = false)
+    void setDiagnosisService(DiagnosisService diagnosisService) {
+        this.diagnosisService = diagnosisService;
+    }
+
+    @Autowired(required = false)
+    void setObservabilitySources(ObservabilitySourcesService observabilitySources) {
+        this.observabilitySources = observabilitySources;
+    }
+
+    /** 兼容旧测试：不注入网关，按本地 Ollama 检查 */
+    public HealthCheckController(
+            String ollamaBaseUrl, String milvusHost, String prometheusBaseUrl,
+            String fastModel, String chatModel, String embeddingModel,
+            MetricsService metricsService) {
+        this(ollamaBaseUrl, milvusHost, prometheusBaseUrl, fastModel, chatModel, embeddingModel,
+                metricsService, null, true);
+    }
+
+    @Autowired
     public HealthCheckController(
             @Value("${spring.ai.ollama.base-url:http://localhost:11434}") String ollamaBaseUrl,
             @Value("${spring.ai.vectorstore.milvus.client.host:localhost}") String milvusHost,
             @Value("${aiops.prometheus.base-url:http://localhost:9090}") String prometheusBaseUrl,
             @Value("${aiops.models.fast}") String fastModel,
             @Value("${spring.ai.ollama.chat.model}") String chatModel,
-            @Value("${spring.ai.ollama.embedding.model}") String embeddingModel) {
+            @Value("${spring.ai.ollama.embedding.model}") String embeddingModel,
+            MetricsService metricsService,
+            @Qualifier("deepChatGateway") DeepChatGateway deepChatGateway,
+            @Value("${aiops.models.local-fallback-enabled:true}") boolean localFallbackEnabled) {
         // 显式超时：RestClient 默认请求工厂不设连接/读取超时，依赖挂起会拖死健康检查本身
         JdkClientHttpRequestFactory factory = new JdkClientHttpRequestFactory(
                 HttpClient.newBuilder().connectTimeout(PROBE_CONNECT_TIMEOUT).build());
@@ -70,6 +111,9 @@ public class HealthCheckController {
         this.milvusHealthUrl = "http://" + milvusHost + ":" + MILVUS_HEALTH_PORT;
         this.prometheusBaseUrl = prometheusBaseUrl;
         this.requiredModels = List.of(fastModel, chatModel, embeddingModel);
+        this.metricsService = metricsService;
+        this.deepChatGateway = deepChatGateway;
+        this.localFallbackEnabled = localFallbackEnabled;
     }
 
     @GetMapping("/check")
@@ -78,6 +122,14 @@ public class HealthCheckController {
         result.put("ollama", checkOllama());
         result.put("milvus", checkMilvus());
         result.put("prometheus", checkPrometheus());
+        result.put("inspection", metricsService.lastInspection());
+        result.put("aiRuntime", metricsService.aiRuntimeSummary());
+        if (diagnosisService != null) {
+            result.put("diagnosis", diagnosisService.runtimeStats());
+        }
+        if (observabilitySources != null) {
+            result.put("observability", observabilitySources.summary());
+        }
         result.put("jvmMemory", checkJvmMemory());
         result.put("diskSpace", checkDiskSpace());
 
@@ -86,6 +138,19 @@ public class HealthCheckController {
 
     private Map<String, Object> checkOllama() {
         Map<String, Object> info = new LinkedHashMap<>();
+        // 生产高可用环境：远程模型是主路径，本地 Ollama 可能根本不存在，不能把“无本地模型”误报成 DOWN
+        if (deepChatGateway != null && deepChatGateway.remoteActive()) {
+            info.put("status", "UP");
+            info.put("mode", "remote");
+            info.put("provider", deepChatGateway.activeProvider());
+            info.put("chain", deepChatGateway.chain());
+            return info;
+        }
+        if (!localFallbackEnabled) {
+            info.put("status", "DOWN");
+            info.put("error", "未配置远程模型，且本地兜底已关闭");
+            return info;
+        }
         try {
             String body = restClient.get().uri(ollamaBaseUrl + "/api/tags").retrieve().body(String.class);
             // 响应体只解析一次复用（此前每个模型各 readTree 一遍，2026-11-14 审查微优化）

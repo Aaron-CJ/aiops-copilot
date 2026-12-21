@@ -4,6 +4,7 @@ import com.aiops.aiopscopilot.common.audit.AuditLogger;
 import com.aiops.aiopscopilot.service.IncidentStore.Incident;
 import com.aiops.aiopscopilot.service.IncidentStore.IncidentStatus;
 import com.aiops.aiopscopilot.service.OpsScheduler.TargetJudgment;
+import com.aiops.aiopscopilot.service.chat.InteractiveTraffic;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Method;
@@ -98,8 +99,10 @@ class FaultInjectionEvaluationTest {
         assertEquals("normal", idleFromStart.status(),
                 "从未观测到流量的空闲实例 QPS=0 是常态，不得判假死: " + idleFromStart);
 
-        // 先观测一轮真实流量建立基线，后续 QPS=0 才是"从有流量跌到零"的假死信号
-        invokeFallback(sched, baseSnapshot());
+        // 连续 3 轮真实流量才建立基线；单次访问不足以把"随后 QPS=0"判成假死
+        for (int i = 0; i < OpsScheduler.ZERO_QPS_TRAFFIC_CONFIRM_ROUNDS; i++) {
+            invokeFallback(sched, baseSnapshot());
+        }
 
         TargetJudgment firstRound = invokeFallback(sched, snap);
         assertEquals("warning", firstRound.status(),
@@ -131,8 +134,8 @@ class FaultInjectionEvaluationTest {
         assertEquals("normal", j.status(),
                 "纯延迟不应触发硬阈值兜底——慢接口是 LLM 语义层用例: " + j);
 
-        // 纯延迟不触发硬阈值（状态仍由 LLM 语义层判定），但指纹必须带 SLOW_REQ：
-        // 否则会被 ZERO_QPS 空闲基线门控当成空闲，慢接口 warning 被静默降成 normal。
+        // 纯延迟虽然不触发硬阈值兜底，但指纹必须保留 SLOW_REQ：
+        // 否则 warning 指纹会退化成 ZERO_QPS，被空闲基线门控误降为 normal。
         assertEquals("WARNING|APP=aiops-copilot;SLOW_REQ;",
                 IncidentStore.fingerprintOf("aiops-copilot", "warning", snap));
     }
@@ -185,7 +188,7 @@ class FaultInjectionEvaluationTest {
 
     /** 与 IncidentStoreTest 相同的手法：依赖为 null 的 OpsScheduler 只测纯逻辑私有方法。 */
     private OpsScheduler newScheduler() {
-        return new OpsScheduler(null, null, null, null, null, new AuditLogger(), null, 45);
+        return new OpsScheduler(null, null, null, null, null, new AuditLogger(), null, 45, new InteractiveTraffic(0));
     }
 
     private TargetJudgment invokeFallback(Map<String, Object> block) throws Exception {
