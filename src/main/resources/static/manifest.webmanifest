@@ -1,0 +1,16 @@
+{
+  "name": "AIOps Copilot · 智能运维工作台",
+  "short_name": "AIOps Copilot",
+  "description": "AIOps Copilot 智能运维工作台 · 知识库问答、自由对话、运维指标与智能客服 · 流式输出 · 本地朗读",
+  "lang": "zh-CN",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#f1f4f9",
+  "theme_color": "#0b1220",
+  "icons": [
+    { "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" },
+    { "src": "icon-maskable.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "maskable" }
+  ]
+}

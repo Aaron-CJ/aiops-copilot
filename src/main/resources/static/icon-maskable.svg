@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="AIOps Copilot 运维徽标（Maskable）">
+  <!--
+    AIOps Copilot 运维控制台徽标（Maskable 版本）：满版深色背景，主体收在安全区内。
+    全部图形由本项目原创矢量几何绘制，不使用第三方图标、字体或位图素材。
+  -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#13285a"/>
+      <stop offset=".55" stop-color="#0b1730"/>
+      <stop offset="1" stop-color="#070d1c"/>
+    </linearGradient>
+    <linearGradient id="pulse" x1="26" y1="70" x2="102" y2="70" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#38bdf8"/>
+      <stop offset=".55" stop-color="#60a5fa"/>
+      <stop offset="1" stop-color="#22d3ee"/>
+    </linearGradient>
+    <pattern id="grid" width="16" height="16" patternUnits="userSpaceOnUse">
+      <path d="M16 0H0v16" fill="none" stroke="#93c5fd" stroke-opacity=".07" stroke-width="1"/>
+    </pattern>
+  </defs>
+  <rect width="128" height="128" fill="url(#bg)"/>
+  <rect width="128" height="128" fill="url(#grid)"/>
+  <rect x="24" y="30" width="80" height="68" rx="11" fill="#0a1428" stroke="#24448c" stroke-width="1.5"/>
+  <circle cx="35" cy="42" r="2.3" fill="#38bdf8"/>
+  <circle cx="43" cy="42" r="2.3" fill="#60a5fa" fill-opacity=".7"/>
+  <circle cx="51" cy="42" r="2.3" fill="#93c5fd" fill-opacity=".45"/>
+  <path d="M35 48h58" stroke="#1e3a8a" stroke-width="1.2"/>
+  <path d="M33 72h13l6-14 9 26 7-18 5 6h19" fill="none" stroke="url(#pulse)" stroke-width="4.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M35 86h10M51 86h7M64 86h10" stroke="#3b82f6" stroke-opacity=".38" stroke-width="2.6" stroke-linecap="round"/>
+</svg>

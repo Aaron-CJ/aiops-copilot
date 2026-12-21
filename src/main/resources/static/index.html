@@ -1,0 +1,716 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0b1220">
+  <meta name="description" content="AIOps Copilot 智能运维工作台：运维问答、实时指标看板、知识库问答、智能客服与自由对话，支持深度诊断和本地朗读">
+  <title>AIOps Copilot · 智能运维工作台</title>
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="stylesheet" href="assets/app.css?v=344">
+</head>
+<body>
+<a class="skip-link" href="#main-content">跳到主内容</a>
+
+<div class="app">
+  <aside id="sidebar" class="sidebar" aria-label="侧栏导航">
+    <div class="sidebar-head">
+      <div class="brand">
+        <img src="icon.svg" alt="" width="36" height="36">
+        <div class="brand-text">
+          <strong>AIOps Copilot</strong>
+          <span class="brand-slogan">智能运维工作台</span>
+        </div>
+      </div>
+      <button id="btn-close-sidebar" class="icon-btn only-mobile" type="button" aria-label="关闭侧栏">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+      <button id="btn-collapse-sidebar" class="icon-btn only-desktop" type="button" aria-label="收起侧栏" title="收起侧栏">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="5" width="17" height="14" rx="2"/><path d="M9 5v14M16 9.5L13 12l3 2.5"/></svg>
+      </button>
+    </div>
+
+    <nav class="sidebar-home-nav" aria-label="工作台导航">
+      <button id="btn-home" class="sidebar-home-btn is-active" type="button" aria-current="page">
+        <span class="sidebar-home-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/></svg>
+        </span>
+        <span class="sidebar-home-copy">
+          <strong>总览</strong>
+          <small>首页与模式入口</small>
+        </span>
+      </button>
+      <button id="btn-dashboard" class="sidebar-home-btn" type="button">
+        <span class="sidebar-home-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><path d="M4 19V5M4 19h16"/><path d="M7.5 15.5l3.2-4.2 2.9 2.2 3.9-5"/><circle cx="18" cy="8.5" r="1.1"/></svg>
+        </span>
+        <span class="sidebar-home-copy">
+          <strong>实时看板</strong>
+          <small>每分钟巡检 · 指标与趋势</small>
+        </span>
+      </button>
+      </nav>
+
+    <div class="sidebar-section-label">
+      <span>工作模式</span>
+      <span class="mode-count" aria-hidden="true">04</span>
+    </div>
+
+    <nav class="new-actions" aria-label="新建会话">
+      <button class="new-btn" type="button" data-new="ops" aria-label="运维问答：查询实时指标">
+        <span class="mode-glyph mode-ops" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 12h4l2.2-5 4 10 2.4-5H21"/>
+          </svg>
+        </span>
+        <span class="new-btn-body">
+          <span class="new-btn-title">运维问答</span>
+          <small>实时指标查询 · 深度诊断</small>
+        </span>
+        <span class="new-btn-arrow" aria-hidden="true">→</span>
+      </button>
+      <button class="new-btn" type="button" data-new="rag" aria-label="知识库问答：严格依据已导入的知识作答">
+        <span class="mode-glyph mode-rag" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 6.5C9.4 5.2 6.1 5.2 4.5 6.6v11.5c1.6-1.4 4.9-1.4 7.5 0z"/>
+            <path d="M12 6.5c2.6-1.3 5.9-1.3 7.5 0v11.5c-1.6-1.4-4.9-1.4-7.5 0z"/>
+          </svg>
+        </span>
+        <span class="new-btn-body">
+          <span class="new-btn-title">知识库问答</span>
+          <small>只依据已导入的资料作答</small>
+        </span>
+        <span class="new-btn-arrow" aria-hidden="true">→</span>
+      </button>
+      <button class="new-btn" type="button" data-new="cs" aria-label="智能客服：知识库驱动，支持未命中引导">
+        <span class="mode-glyph mode-cs" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M5 12a7 7 0 0 1 14 0"/>
+            <rect x="3.5" y="12" width="3.5" height="5.5" rx="1.4"/>
+            <rect x="17" y="12" width="3.5" height="5.5" rx="1.4"/>
+            <path d="M19 17.5c0 2-1.6 3-4 3h-1.5"/>
+          </svg>
+        </span>
+        <span class="new-btn-body">
+          <span class="new-btn-title">智能客服</span>
+          <small>依据知识库回答 · 找不到时转人工</small>
+        </span>
+        <span class="new-btn-arrow" aria-hidden="true">→</span>
+      </button>
+      <button class="new-btn" type="button" data-new="chat" aria-label="自由对话：通用助手，支持深度推理">
+        <span class="mode-glyph mode-chat" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4.5 5.5h15v9.5H10l-5.5 4v-4H4.5z"/>
+            <path d="M8.5 10.2h.01M12 10.2h.01M15.5 10.2h.01"/>
+          </svg>
+        </span>
+        <span class="new-btn-body">
+          <span class="new-btn-title">自由对话</span>
+          <small>通用助手，支持深度推理</small>
+        </span>
+        <span class="new-btn-arrow" aria-hidden="true">→</span>
+      </button>
+    </nav>
+
+    <div class="list-head">
+      <span>会话记录</span>
+      <span id="conv-count" class="counter"></span>
+    </div>
+    <div class="conv-search">
+      <svg class="conv-search-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>
+      <input id="conv-search" type="search" placeholder="搜索标题或模式" autocomplete="off" spellcheck="false" aria-label="搜索会话">
+      <button id="conv-search-clear" class="conv-search-clear" type="button" hidden aria-label="清空搜索">×</button>
+    </div>
+    <div id="conv-list" class="conv-list" aria-label="会话列表"></div>
+
+    <div class="sidebar-foot">
+      <button id="btn-settings" class="sidebar-link" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.03 1.56V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 8.9 19.4a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.56-1.03H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 8.9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34H9a1.7 1.7 0 0 0 1.03-1.56V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1.03 1.56 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87V9c.2.63.8 1.06 1.56 1.06H21a2 2 0 1 1 0 4h-.09c-.7 0-1.3.4-1.51 1z"/></svg>
+        <span>系统设置</span>
+      </button>
+      <div id="model-status" class="model-status">
+        <span class="status-dot ok" aria-hidden="true"></span>
+        <span>AI 与朗读均在本机配置</span>
+      </div>
+    </div>
+  </aside>
+
+  <div id="scrim" class="scrim" hidden></div>
+
+  <main id="main-content" class="main">
+    <header class="topbar">
+      <div class="topbar-lead">
+        <button id="btn-menu" class="icon-btn only-mobile" type="button" aria-label="打开侧栏" aria-expanded="false" title="打开侧栏">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6.5h16M4 12h16M4 17.5h16"/></svg>
+        </button>
+        <button id="btn-back" class="icon-btn topbar-back" type="button" aria-label="返回运维工作台" title="返回运维工作台" hidden>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14.5 5.5L8 12l6.5 6.5"/></svg>
+        </button>
+        <div class="topbar-title">
+          <strong id="chat-title">工作台首页</strong>
+          <span id="chat-subtitle">智能运维与知识服务控制台</span>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <span id="yield-badge" class="badge warn" hidden>巡检进行中</span>
+        <span class="sys-status" title="服务连接正常" aria-label="服务在线">
+          <i class="status-dot ok" aria-hidden="true"></i>
+          <span>服务在线</span>
+        </span>
+        <button id="btn-tts" class="topbar-toggle" type="button" aria-pressed="false" aria-label="开启自动朗读" title="自动朗读已关闭（点击开启）">
+          <span class="toggle-dot" aria-hidden="true"></span>
+          <span class="toggle-label">自动朗读</span>
+          <span class="pill-state-text">关</span>
+        </button>
+      </div>
+    </header>
+
+    <section id="view-home" class="view home-view" aria-label="运维工作台">
+      <div class="home-inner">
+        <div class="page-head">
+          <div class="page-head-copy">
+            <span class="eyebrow">OVERVIEW</span>
+            <h1>运维工作台</h1>
+            <p>在一个工作台里完成运维问答、实时指标查看与深度诊断，也提供知识库问答、智能客服和日常对话。</p>
+          </div>
+        </div>
+
+        <div class="stat-grid" aria-label="运行概览">
+          <div class="stat-card">
+            <div class="stat-card-top"><span class="stat-label">会话总数</span></div>
+            <strong id="stat-conversations" class="stat-value">0</strong>
+            <span class="stat-meta">保存在服务器，手机和电脑自动同步</span>
+          </div>
+          <div class="stat-card">
+            <div class="stat-card-top"><span class="stat-label">进行中任务</span></div>
+            <strong id="stat-generating" class="stat-value">0</strong>
+            <span class="stat-meta">正在生成回复的会话</span>
+          </div>
+          <button id="stat-dashboard" class="stat-card stat-card-link" type="button" aria-label="打开数据实时看板">
+            <span class="stat-card-top">
+              <span class="stat-label">实时看板</span>
+              <span class="stat-card-cta">
+                <span class="stat-link-icon" aria-hidden="true">
+                  <svg viewBox="0 0 16 16" width="14" height="14" fill="none">
+                    <path d="M6 3.5 10.5 8 6 12.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+                  </svg>
+                </span>
+              </span>
+            </span>
+            <strong id="stat-dashboard-value" class="stat-value">等待数据</strong>
+            <span id="stat-dashboard-meta" class="stat-meta">点击打开 · 每分钟自动巡检</span>
+          </button>
+          <div class="stat-card">
+            <div class="stat-card-top"><span class="stat-label">访问令牌</span></div>
+            <strong id="stat-token" class="stat-value is-warn">未配置</strong>
+            <span id="stat-token-meta" class="stat-meta">本机调试可不填；正式部署需配置</span>
+          </div>
+        </div>
+
+        <div class="section-head">
+          <div class="section-heading">
+            <span class="section-eyebrow">WORK MODES</span>
+            <h2>选择工作模式</h2>
+            <p class="section-hint">选择一种方式开始新对话；历史对话按类型整理在左侧。</p>
+          </div>
+        </div>
+
+        <div class="mode-grid" aria-label="工作模式">
+          <article class="mode-card mode-card-ops" style="--mode-accent:#ea580c">
+            <div class="mode-top">
+              <span class="mode-tag" aria-hidden="true">
+                <svg viewBox="0 0 24 24"><path d="M3 12h4l2.2-5 4 10 2.4-5H21"/></svg>
+              </span>
+              <span class="mode-index">01</span>
+            </div>
+            <h2>运维问答</h2>
+            <p>用自然语言询问实时监控指标，AI 会自动查询数据；遇到复杂故障，可在同一入口切换到“深度诊断”深入分析。</p>
+            <div class="mode-bottom">
+              <button class="mode-card-hit" type="button" data-new="ops" aria-label="进入运维问答">
+                <span>进入</span>
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h13M13 6.5l5.5 5.5-5.5 5.5"/></svg>
+              </button>
+            </div>
+          </article>
+          <article class="mode-card mode-card-rag" style="--mode-accent:#2563eb">
+            <div class="mode-top">
+              <span class="mode-tag" aria-hidden="true">
+                <svg viewBox="0 0 24 24"><path d="M12 6.5C9.4 5.2 6.1 5.2 4.5 6.6v11.5c1.6-1.4 4.9-1.4 7.5 0z"/><path d="M12 6.5c2.6-1.3 5.9-1.3 7.5 0v11.5c-1.6-1.4-4.9-1.4-7.5 0z"/></svg>
+              </span>
+              <span class="mode-index">02</span>
+            </div>
+            <h2>知识库问答</h2>
+            <p>只依据已导入的资料回答，并在下方标出来源；找不到答案时会直接说明，不会编造。</p>
+            <div class="mode-bottom">
+              <button class="mode-card-hit" type="button" data-new="rag" aria-label="进入知识库问答">
+                <span>进入</span>
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h13M13 6.5l5.5 5.5-5.5 5.5"/></svg>
+              </button>
+            </div>
+          </article>
+          <article class="mode-card mode-card-cs" style="--mode-accent:#7c3aed">
+            <div class="mode-top">
+              <span class="mode-tag" aria-hidden="true">
+                <svg viewBox="0 0 24 24"><path d="M5 12a7 7 0 0 1 14 0"/><rect x="3.5" y="12" width="3.5" height="5.5" rx="1.4"/><rect x="17" y="12" width="3.5" height="5.5" rx="1.4"/><path d="M19 17.5c0 2-1.6 3-4 3h-1.5"/></svg>
+              </span>
+              <span class="mode-index">03</span>
+            </div>
+            <h2>智能客服</h2>
+            <p>以客服口吻依据知识库解答使用问题；资料里找不到答案时，会引导联系人工客服。</p>
+            <div class="mode-bottom">
+              <button class="mode-card-hit" type="button" data-new="cs" aria-label="进入智能客服">
+                <span>进入</span>
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h13M13 6.5l5.5 5.5-5.5 5.5"/></svg>
+              </button>
+            </div>
+          </article>
+          <article class="mode-card mode-card-chat" style="--mode-accent:#0d9488">
+            <div class="mode-top">
+              <span class="mode-tag" aria-hidden="true">
+                <svg viewBox="0 0 24 24"><path d="M4.5 5.5h15v9.5H10l-5.5 4v-4H4.5z"/><path d="M8.5 10.2h.01M12 10.2h.01M15.5 10.2h.01"/></svg>
+              </span>
+              <span class="mode-index">04</span>
+            </div>
+            <h2>自由对话</h2>
+            <p>通用助手，适合日常写作、分析与编程问答；需要更严谨的分析时，可直接开启“深度推理”。</p>
+            <div class="mode-bottom">
+              <button class="mode-card-hit" type="button" data-new="chat" aria-label="进入自由对话">
+                <span>进入</span>
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h13M13 6.5l5.5 5.5-5.5 5.5"/></svg>
+              </button>
+            </div>
+          </article>
+        </div>
+
+        <div class="ops-panel">
+          <div class="ops-panel-head">
+            <span class="section-eyebrow">OPERATION NOTES</span>
+            <h3>运行与配置提示</h3>
+          </div>
+          <ul class="ops-notes">
+            <li><strong>会话存储</strong><span>对话和消息保存在服务器，手机和电脑访问同一服务时会自动同步。</span></li>
+            <li><strong>访问令牌</strong><span>正式环境需在“系统设置”里填写访问令牌；令牌只保存在当前浏览器。</span></li>
+            <li><strong>后台巡检</strong><span>后台每分钟检查一次核心指标；顶部显示“巡检进行中”时，回答可能会短暂等待。实时数据可在左侧“实时看板”查看。</span></li>
+            <li><strong>深度诊断</strong><span>进入运维问答后，在对话页顶部切换“实时问答 / 深度诊断”即可提交疑难问题；深度诊断会排队逐个执行，通常需要几分钟，任务和报告在服务重启后会清空。</span></li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-dashboard" class="view dashboard-view" aria-label="数据实时看板" hidden>
+      <div class="dashboard-inner">
+        <div class="page-head dashboard-head">
+          <div class="page-head-copy">
+            <span class="eyebrow">LIVE TELEMETRY</span>
+            <h1>数据实时看板</h1>
+            <p>展示后台每分钟巡检采集的监控指标、AI 判断结果和事件记录；页面每 10 秒自动刷新，不会因此额外调用 AI 模型。</p>
+          </div>
+          <div class="dashboard-head-actions">
+            <span id="dash-live-pill" class="dash-live-pill"><i aria-hidden="true"></i><span id="dash-live-text">每 10 秒自动刷新</span></span>
+            <button id="btn-dashboard-refresh" class="btn" type="button">立即刷新</button>
+          </div>
+        </div>
+
+        <div id="dash-error" class="dash-error" role="alert" hidden></div>
+
+        <div class="stat-grid dash-kpi-grid" aria-label="巡检概览">
+          <div class="stat-card">
+            <div class="stat-card-top"><span class="stat-label">巡检状态</span></div>
+            <strong id="dash-status" class="stat-value">等待数据</strong>
+            <span id="dash-status-meta" class="stat-meta">等待首轮巡检完成…</span>
+          </div>
+          <div class="stat-card">
+            <div class="stat-card-top"><span class="stat-label">活跃事件</span></div>
+            <strong id="dash-incident-count" class="stat-value">0</strong>
+            <span id="dash-incident-meta" class="stat-meta">近 1 小时已恢复 0 条</span>
+          </div>
+          <div class="stat-card">
+            <div class="stat-card-top"><span class="stat-label">最近一轮耗时</span></div>
+            <strong id="dash-duration" class="stat-value">--</strong>
+            <span id="dash-duration-meta" class="stat-meta">采集指标 + AI 判断的总耗时</span>
+          </div>
+          <div class="stat-card">
+            <div class="stat-card-top"><span class="stat-label">监控目标</span></div>
+            <strong id="dash-target-count" class="stat-value">0</strong>
+            <span id="dash-target-meta" class="stat-meta">当前应用默认在监控范围内</span>
+          </div>
+        </div>
+
+        <div class="dash-main-grid">
+          <section class="dash-panel">
+            <header class="dash-panel-head">
+              <div class="dash-panel-title">
+                <strong>目标核心指标</strong>
+                <small>显示 -- 表示本轮没取到数据</small>
+              </div>
+              <div id="dash-target-tabs" class="dash-target-tabs" role="tablist" aria-label="监控目标" hidden></div>
+            </header>
+            <div class="dash-panel-body">
+              <div id="dash-targets"></div>
+            </div>
+          </section>
+          <section class="dash-panel">
+            <header class="dash-panel-head">
+              <div class="dash-panel-title">
+                <strong>巡检事件</strong>
+                <small class="dash-incident-sub">异常与恢复记录</small>
+              </div>
+              <div class="dash-panel-head-actions">
+                <span id="dash-incident-badge" class="dash-mini-badge">无活跃事件</span>
+                <button id="btn-dash-diagnosis" class="dash-diag-link" type="button">深度诊断 →</button>
+              </div>
+            </header>
+            <div class="dash-panel-body">
+              <div id="dash-incidents" class="dash-incidents"></div>
+            </div>
+          </section>
+        </div>
+
+        <div class="dash-bottom-grid">
+          <section class="dash-panel">
+            <header class="dash-panel-head">
+              <div class="dash-panel-title">
+                <strong>指标趋势</strong>
+                <small>最近 60 次巡检 · CPU / 内存使用率</small>
+              </div>
+              <div class="dash-chart-legend" aria-hidden="true">
+                <span><i style="background:#2563eb"></i>CPU</span>
+                <span><i style="background:#0d9488"></i>内存</span>
+              </div>
+            </header>
+            <div class="dash-panel-body">
+              <div id="dash-trend" class="dash-trend"></div>
+            </div>
+          </section>
+          <section class="dash-panel">
+            <header class="dash-panel-head">
+              <div class="dash-panel-title">
+                <strong>依赖服务</strong>
+                <small>异常时会显示原因</small>
+              </div>
+              <span id="dash-health-time" class="dash-mini-badge">--:--:--</span>
+            </header>
+            <div class="dash-panel-body">
+              <div id="dash-health" class="dash-health"></div>
+            </div>
+          </section>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-chat" class="view chat-view" aria-label="会话" hidden>
+      <div class="chat-shell">
+        <div id="ops-mode-bar" class="ops-mode-bar" hidden>
+          <div class="ops-mode-inner">
+            <div class="ops-mode-tabs" role="tablist" aria-label="运维问答能力">
+              <button id="ops-mode-chat" class="ops-mode-tab is-active" type="button" role="tab" aria-selected="true">
+                <span class="ops-mode-tab-icon" aria-hidden="true">⌁</span>
+                <span class="ops-mode-tab-copy">
+                  <strong>实时问答</strong>
+                  <small>自动查询实时指标 · 快速回答</small>
+                </span>
+              </button>
+              <button id="ops-mode-diagnosis" class="ops-mode-tab" type="button" role="tab" aria-selected="false">
+                <span class="ops-mode-tab-icon" aria-hidden="true">✦</span>
+                <span class="ops-mode-tab-copy">
+                  <strong>深度诊断</strong>
+                  <small>AI 深入分析 · 约 1–7 分钟</small>
+                </span>
+              </button>
+            </div>
+            <span class="ops-mode-note">同一个入口 · 按需切换</span>
+          </div>
+        </div>
+
+        <div id="ops-diagnosis-pane" class="ops-diagnosis-pane" hidden>
+          <div class="ops-diagnosis-inner">
+            <div class="ops-diag-head">
+              <div>
+                <span class="eyebrow">DEEP DIAGNOSIS</span>
+                <h2>深度诊断</h2>
+                <p>提交后，后台会收集最新指标，再交给 AI 深入分析。任务和报告只在本次服务运行期间保留，重启后会清空。</p>
+              </div>
+              <div class="ops-diag-actions">
+                <span class="dash-live-pill"><i aria-hidden="true"></i><span>进行中自动刷新</span></span>
+                <button id="btn-diagnosis-refresh" class="btn" type="button">刷新列表</button>
+              </div>
+            </div>
+
+            <div id="diag-error" class="dash-error" role="alert" hidden></div>
+
+            <section class="dash-panel diag-compose-panel">
+              <header class="dash-panel-head">
+                <div class="dash-panel-title">
+                  <strong>新建诊断任务</strong>
+                  <small>可选填你关心的问题；不填则由 AI 基于最新指标自动分析</small>
+                </div>
+                <span class="dash-mini-badge">AI 分析</span>
+              </header>
+              <div class="dash-panel-body">
+                <label class="sr-only" for="diag-note">深度诊断关注点</label>
+                <textarea id="diag-note" class="diag-textarea" maxlength="1000" rows="3" placeholder="可选：填写希望重点分析的问题，例如“为什么线程池阻塞持续升高”"></textarea>
+                <div class="diag-compose-foot">
+                  <span class="diag-hint">手动提交的任务会直接排队处理；执行期间后台巡检会自动放慢，避免抢占资源。</span>
+                  <button id="btn-diagnosis-submit" class="btn primary diag-submit-btn" type="button">提交诊断</button>
+                </div>
+              </div>
+            </section>
+
+            <section class="dash-panel diag-list-panel">
+              <header class="dash-panel-head">
+                <div class="dash-panel-title">
+                  <strong>最近诊断任务</strong>
+                  <small>按时间倒序排列；有任务排队或分析中时自动刷新</small>
+                </div>
+                <span id="diag-task-badge" class="dash-mini-badge">0 个任务</span>
+              </header>
+              <div class="dash-panel-body">
+                <div id="diag-task-list" class="diag-list">
+                  <div class="dash-empty">正在读取诊断任务…</div>
+                </div>
+              </div>
+            </section>
+          </div>
+        </div>
+
+        <div id="messages" class="messages" role="log" aria-label="对话消息"></div>
+        <button id="btn-jump" class="jump-btn" type="button" hidden>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v13M6.5 12.5L12 18l5.5-5.5"/></svg>
+          回到底部
+        </button>
+        <form id="composer" class="composer" autocomplete="off">
+          <div class="composer-main">
+            <label class="sr-only" for="input">输入消息</label>
+            <textarea id="input" rows="1" placeholder="输入消息…（Enter 换行，Shift+Enter 发送）"></textarea>
+            <div class="composer-foot">
+              <button id="btn-deep" class="deep-toggle" type="button" aria-pressed="false" hidden>
+                <span class="deep-toggle-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24"><path d="M12 3l1.9 4.6L18.5 9.5l-4.6 1.9L12 16l-1.9-4.6L5.5 9.5l4.6-1.9z"/><path d="M18.5 15.5l.9 2.1 2.1.9-2.1.9-.9 2.1-.9-2.1-2.1-.9 2.1-.9z"/></svg>
+                </span>
+                <span class="deep-toggle-label">深度推理</span>
+                <span class="deep-toggle-track" aria-hidden="true"><span class="deep-toggle-knob"></span></span>
+              </button>
+              <span id="live-status" class="live-status" role="status" aria-live="polite"></span>
+              <button id="btn-stop" class="send-btn stop-btn" type="button" hidden>停止生成</button>
+              <button id="btn-send" class="send-btn" type="submit" disabled>
+                发送
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 12L19.5 5l-4 14-3.8-5.2z"/><path d="M11.7 13.8L19.5 5"/></svg>
+              </button>
+            </div>
+          </div>
+        </form>
+      </div>
+    </section>
+  </main>
+</div>
+
+<div id="action-island" class="action-island" role="status" aria-live="polite" hidden>
+  <span id="action-island-text" class="action-island-text"></span>
+</div>
+
+<div id="toast-stack" class="toast-stack" role="status" aria-live="polite"></div>
+
+<!-- 系统设置 -->
+<div id="settings-modal" class="modal" hidden>
+  <div class="modal-panel settings-panel" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+    <header class="modal-head settings-head">
+      <div class="settings-heading">
+        <span class="settings-eyebrow">PREFERENCES</span>
+        <h2 id="settings-title">系统设置</h2>
+        <p>访问令牌、本地朗读与界面显示偏好，仅保存在当前设备。</p>
+      </div>
+      <button class="icon-btn modal-close" type="button" data-close="settings" aria-label="关闭设置">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </header>
+    <div class="modal-body settings-body">
+      <fieldset class="field-group">
+        <legend>访问权限</legend>
+        <div class="field">
+          <label for="set-token">访问令牌</label>
+          <input id="set-token" type="password" autocomplete="off" placeholder="正式环境填写访问令牌；本机调试可留空">
+          <span id="set-token-help" class="hint">令牌只保存在当前浏览器，每次请求会自动带上。</span>
+          <div id="settings-auth-error" class="settings-auth-error" role="alert" hidden></div>
+        </div>
+      </fieldset>
+
+      <fieldset class="field-group">
+        <legend>本地朗读</legend>
+        <div class="field">
+          <label class="switch-row" for="set-tts-enabled">
+            <input id="set-tts-enabled" type="checkbox" checked>
+            <span class="switch-ui" aria-hidden="true"></span>
+            <span class="switch-copy"><strong>启用朗读</strong><small>只使用设备本地音色，不发起网络请求</small></span>
+          </label>
+        </div>
+        <div class="field">
+          <label class="switch-row" for="set-auto-read">
+            <input id="set-auto-read" type="checkbox" checked>
+            <span class="switch-ui" aria-hidden="true"></span>
+            <span class="switch-copy"><strong>自动朗读回复</strong><small>生成完成后自动朗读；也可在顶栏随时开关</small></span>
+          </label>
+        </div>
+        <div class="field">
+          <label for="set-voice">本地音色</label>
+          <select id="set-voice"></select>
+          <span id="voice-status" class="hint" role="status" aria-live="polite"></span>
+        </div>
+        <div class="field field-two-col">
+          <div>
+            <label for="set-rate">语速 <output id="out-rate">1.0</output></label>
+            <input id="set-rate" type="range" min="0.5" max="2" step="0.1" value="1">
+          </div>
+          <div>
+            <label for="set-pitch">音调 <output id="out-pitch">1.0</output></label>
+            <input id="set-pitch" type="range" min="0.5" max="1.5" step="0.1" value="1">
+          </div>
+        </div>
+        <div class="field">
+          <label class="switch-row" for="set-prosody">
+            <input id="set-prosody" type="checkbox" checked>
+            <span class="switch-ui" aria-hidden="true"></span>
+            <span class="switch-copy"><strong>语气变化</strong><small>按标点轻微调整语速与音调</small></span>
+          </label>
+        </div>
+        <div class="field">
+          <label class="switch-row" for="set-fallback">
+            <input id="set-fallback" type="checkbox">
+            <span class="switch-ui" aria-hidden="true"></span>
+            <span class="switch-copy"><strong>没有本地音色时使用系统默认朗读</strong><small>设备没有自带音色时才生效，部分系统可能会联网</small></span>
+          </label>
+        </div>
+        <div class="field">
+          <button id="btn-test-voice" class="btn" type="button">试听朗读</button>
+        </div>
+      </fieldset>
+
+      <fieldset class="field-group">
+        <legend>回答展示</legend>
+        <div class="field">
+          <label class="switch-row" for="set-reasoning">
+            <input id="set-reasoning" type="checkbox" checked>
+            <span class="switch-ui" aria-hidden="true"></span>
+            <span class="switch-copy"><strong>显示思考过程</strong><small>开启深度推理时展示 AI 的分析步骤（默认收起）</small></span>
+          </label>
+        </div>
+        <div class="field">
+          <span class="field-label">模式助手头像</span>
+          <p class="field-desc">四种模式各自独立，上传后自动同步到手机与电脑。</p>
+          <div class="mode-avatar-grid">
+            <div class="mode-avatar-card" data-avatar-mode="ops">
+              <div id="assistant-avatar-preview-ops" class="assistant-avatar-preview" aria-hidden="true">运</div>
+              <div class="assistant-avatar-copy">
+                <strong class="mode-avatar-title">运维问答</strong>
+                <div class="row-actions">
+                  <label class="btn small" for="set-assistant-avatar-ops">选择图片</label>
+                  <input id="set-assistant-avatar-ops" type="file" accept="image/*" hidden data-avatar-input="ops">
+                  <button class="btn small ghost-btn" type="button" data-avatar-clear="ops">恢复默认</button>
+                </div>
+              </div>
+            </div>
+            <div class="mode-avatar-card" data-avatar-mode="rag">
+              <div id="assistant-avatar-preview-rag" class="assistant-avatar-preview" aria-hidden="true">知</div>
+              <div class="assistant-avatar-copy">
+                <strong class="mode-avatar-title">知识库问答</strong>
+                <div class="row-actions">
+                  <label class="btn small" for="set-assistant-avatar-rag">选择图片</label>
+                  <input id="set-assistant-avatar-rag" type="file" accept="image/*" hidden data-avatar-input="rag">
+                  <button class="btn small ghost-btn" type="button" data-avatar-clear="rag">恢复默认</button>
+                </div>
+              </div>
+            </div>
+            <div class="mode-avatar-card" data-avatar-mode="cs">
+              <div id="assistant-avatar-preview-cs" class="assistant-avatar-preview" aria-hidden="true">客</div>
+              <div class="assistant-avatar-copy">
+                <strong class="mode-avatar-title">智能客服</strong>
+                <div class="row-actions">
+                  <label class="btn small" for="set-assistant-avatar-cs">选择图片</label>
+                  <input id="set-assistant-avatar-cs" type="file" accept="image/*" hidden data-avatar-input="cs">
+                  <button class="btn small ghost-btn" type="button" data-avatar-clear="cs">恢复默认</button>
+                </div>
+              </div>
+            </div>
+            <div class="mode-avatar-card" data-avatar-mode="chat">
+              <div id="assistant-avatar-preview-chat" class="assistant-avatar-preview" aria-hidden="true">助</div>
+              <div class="assistant-avatar-copy">
+                <strong class="mode-avatar-title">自由对话</strong>
+                <div class="row-actions">
+                  <label class="btn small" for="set-assistant-avatar-chat">选择图片</label>
+                  <input id="set-assistant-avatar-chat" type="file" accept="image/*" hidden data-avatar-input="chat">
+                  <button class="btn small ghost-btn" type="button" data-avatar-clear="chat">恢复默认</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </fieldset>
+
+      <fieldset class="field-group">
+        <legend>知识库资料</legend>
+        <div class="field">
+          <p class="field-desc">上传或粘贴你自己的资料，系统会把它们和内置资料一起整理成知识库内容。支持 PDF、Word（.docx / .doc）、TXT、Markdown 文件（单个不超过 10MB），也可以直接粘贴文字；扫描版 PDF 请先转成文字版。</p>
+          <div class="knowledge-doc-grid">
+            <label class="knowledge-input-col">
+              <span class="field-label">资料标题</span>
+              <input id="knowledge-doc-title" type="text" maxlength="80" placeholder="例如：机房巡检规范" autocomplete="off">
+            </label>
+            <div class="knowledge-input-col">
+              <label class="field-label" for="knowledge-doc-scope">适用范围</label>
+              <select id="knowledge-doc-scope">
+                <option value="internal">仅知识库问答</option>
+                <option value="cs">知识库问答 + 智能客服</option>
+              </select>
+            </div>
+          </div>
+          <p class="hint knowledge-scope-hint">知识库问答会检索全部资料；如果这份资料也要供智能客服使用，请选择“知识库问答 + 智能客服”。</p>
+          <textarea id="knowledge-doc-content" maxlength="100000" aria-label="资料正文" placeholder="把资料正文粘贴到这里，或点击下方“上传 PDF / Word / TXT / MD”选择文件……"></textarea>
+          <div class="row-actions">
+            <button id="btn-add-knowledge-doc" class="btn small" type="button">添加文字资料</button>
+            <label class="btn small knowledge-file-btn" for="knowledge-file-input">上传 PDF / Word / TXT / MD</label>
+            <input id="knowledge-file-input" type="file" accept=".pdf,.doc,.docx,.txt,.md,.markdown,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain,text/markdown" hidden>
+          </div>
+          <span id="knowledge-doc-status" class="hint knowledge-rebuild-status" role="status" aria-live="polite"></span>
+        </div>
+        <div class="field">
+          <div class="knowledge-doc-head">
+            <span class="field-label">已添加的资料</span>
+            <span id="knowledge-doc-count" class="hint">正在读取…</span>
+          </div>
+          <div id="knowledge-doc-list" class="knowledge-doc-list" aria-live="polite"></div>
+        </div>
+        <div class="field">
+          <p class="field-desc">添加或删除资料后，点击“更新知识库”让问答用上最新资料。需要 Ollama（bge-m3）和 Milvus 正常运行；整理期间请勿关闭服务。</p>
+          <div class="row-actions">
+            <button id="btn-rebuild-knowledge" class="btn" type="button">更新知识库</button>
+          </div>
+          <span id="knowledge-rebuild-status" class="hint knowledge-rebuild-status" role="status" aria-live="polite"></span>
+        </div>
+      </fieldset>
+    </div>
+    <footer class="modal-foot">
+      <button class="btn ghost-btn" type="button" data-close="settings">取消</button>
+      <button id="btn-save-settings" class="btn primary" type="button">保存设置</button>
+    </footer>
+  </div>
+</div>
+
+<!-- 确认框 -->
+<div id="confirm-modal" class="modal confirm-modal" hidden>
+  <div class="modal-panel confirm-panel" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-message">
+    <header class="modal-head">
+      <h2 id="confirm-title">确认操作</h2>
+    </header>
+    <div class="modal-body">
+      <p id="confirm-message" class="confirm-message"></p>
+    </div>
+    <footer class="modal-foot">
+      <button class="btn ghost-btn" type="button" data-close="confirm">取消</button>
+      <button id="confirm-ok" class="btn danger" type="button">确认</button>
+    </footer>
+  </div>
+</div>
+
+<script type="module" src="assets/app.js?v=344"></script>
+</body>
+</html>
